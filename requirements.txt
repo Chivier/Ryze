@@ -1,12 +1,12 @@
 # Core dependencies
 gradio>=6.0.0,<7
-torch>=2.0.0
-transformers>=4.46.0,<5
+torch>=2.4.0
+transformers>=5.10.0,<6
 datasets>=2.14.0
-accelerate>=0.24.0
+accelerate>=1.1.0
 
 # LoRA and PEFT
-peft>=0.7.0
+peft>=0.21.2
 safetensors>=0.4.0
 
 # Document parsing (OXR runs as a separate service)

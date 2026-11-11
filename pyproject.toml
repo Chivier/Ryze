@@ -9,11 +9,11 @@ description = "LLM fine-tuning pipeline with cluster scheduling support"
 requires-python = ">=3.10"
 dependencies = [
     "gradio>=6.0.0,<7",
-    "torch>=2.0.0",
-    "transformers>=4.46.0,<5",
+    "torch>=2.4.0",
+    "transformers>=5.10.0,<6",
     "datasets>=2.14.0",
-    "accelerate>=0.24.0",
-    "peft>=0.7.0",
+    "accelerate>=1.1.0",
+    "peft>=0.21.2",
     "safetensors>=0.4.0",
     "PyMuPDF>=1.23.0",
     "httpx>=0.27.0",

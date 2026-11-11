@@ -13,7 +13,7 @@ pip install -e '.[dev]'
 # Optional: pip install -e '.[quantization]'
 ```
 
-Ryze requires Python 3.10+, Gradio 6.x, and Transformers 4.46–4.x. GPU training requires a compatible PyTorch/CUDA installation. OXR runs in a **separate service/environment**: do not install its vLLM, Torch, or Transformers dependencies into Ryze's training environment. Tesseract is no longer used.
+Ryze requires Python 3.10+, Gradio 6.x, Transformers 5.10–5.x, PyTorch 2.4+, Accelerate 1.1+, and PEFT 0.21.2+. GPU training requires a compatible PyTorch/CUDA installation. OXR runs in a **separate service/environment**: do not install its vLLM, Torch, or Transformers dependencies into Ryze's training environment. Tesseract is no longer used.
 
 ## Deploy OXR
 
@@ -151,6 +151,8 @@ These checks exercise the OXR response/failure contract with an isolated HTTP tr
 
 ## Maintenance changes
 
+- Raised the Transformers security floor to 5.10.0 in both dependency manifests, addressing Dependabot alerts [#1](https://github.com/Chivier/Ryze/security/dependabot/1) (remote code execution), [#2](https://github.com/Chivier/Ryze/security/dependabot/2) (LightGlue model initialization code execution), and [#3](https://github.com/Chivier/Ryze/security/dependabot/3) (chat-template save path traversal). Aligned the PyTorch/Accelerate minimums with Transformers 5 and selected the validated PEFT version floor. Existing environments must run `pip install --upgrade -e '.[dev]'` (or `pip install --upgrade -r requirements.txt`).
+- Validated with Transformers 5.10.0, PEFT 0.21.2, Accelerate 1.15.0, and CPU PyTorch 2.15.0: 85 training/evaluation unit tests passed; local tiny-model smoke checks covered full SFT, LoRA SFT, validation, checkpoint reload, and merged-model logit equivalence. CUDA and quantized training were not exercised.
 - Replaced local Tesseract parsing with the OXR sync parsing API, preserving structured output and surfacing parsing failures.
 - Removed destructive Markdown character stripping; bounded CJK chunks; prevented Markdown/dataset artifact collisions and empty training splits.
 - Corrected response-label handling and sampled-token policy optimization in the trainers.
