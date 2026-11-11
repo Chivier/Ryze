@@ -37,18 +37,22 @@ class GPUTask(RyzeTask):
 
 class TestDistributedPipeline:
     def test_mixed_cpu_gpu_pipeline(self):
-        """CPU tasks run locally, GPU tasks attempt cluster then fallback."""
+        """CPU stages complete, but unsupported remote training must not run locally."""
         mock_mgr = MagicMock()
-        mock_mgr.acquire_instance = MagicMock(return_value=None)  # No cluster available
 
         runner = DistributedRunner(pylet_manager=mock_mgr)
         pipeline = PipelineOrchestrator()
 
         cpu_task = CPUTask()
         gpu_task = GPUTask()
+        gpu_task.execute = MagicMock()
 
         cpu_id = pipeline.add_task(cpu_task)
         pipeline.add_task(gpu_task, depends_on=[cpu_id])
 
         results = pipeline.run(runner=runner)
-        assert all(r.status == TaskStatus.COMPLETED for r in results.values())
+        assert results[cpu_task.task_id].status == TaskStatus.COMPLETED
+        assert results[gpu_task.task_id].status == TaskStatus.FAILED
+        assert "remote task submission and result transport" in results[gpu_task.task_id].error
+        gpu_task.execute.assert_not_called()
+        mock_mgr.acquire_instance.assert_not_called()

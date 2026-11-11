@@ -7,9 +7,9 @@ def create_default_config(output_path: str):
     config = {
         "data_processing": {
             "ocr": {
-                "language": "eng+chi_sim",
-                "dpi": 300,
-                "use_gpu": False
+                "base_url": "http://127.0.0.1:8000/v1",
+                "api_key": "dummy",
+                "timeout": 300
             },
             "dataset": {
                 "min_text_length": 50,

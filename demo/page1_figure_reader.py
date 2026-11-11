@@ -22,19 +22,21 @@ st.markdown("""
 
 
 
-def read_figure(agent, image, abstract, legend, additional_info):
+def read_figure(agent, image, abstract, legend, additional_info, prompt=""):
     if agent.model == "openrouter/mistralai/pixtral-12b":
         agent.append_message(
             MessageType.TEXT,
             "This figure comes from a biology paper. With the information given, describe the figure in detail.",
         )
-        if abstract != "":
-            agent.append_message(MessageType.TEXT, "The paper is about (here comes the abstract): " + abstract + "\n")
+    if abstract != "":
+        agent.append_message(MessageType.TEXT, "The paper is about (here comes the abstract): " + abstract + "\n")
     agent.append_message(MessageType.IMAGE_BASE64, image)
     if legend != "":
         agent.append_message(MessageType.TEXT, "Here is the legend(our figure's legend is contained in the following paragraph, just read the **RELATED** part): " + legend + "\n")
     if additional_info != "":
         agent.append_message(MessageType.TEXT, "Additional(This is hint for the description of the figure, sometimes it's just nothing): " + additional_info + "\n")
+    if prompt.strip():
+        agent.append_message(MessageType.TEXT, prompt)
     if agent.model == "openrouter/mistralai/pixtral-12b":
         agent.append_message(
             MessageType.TEXT,
@@ -88,12 +90,10 @@ def main():
                     input_abstract,
                     input_legend,
                     input_additional_info,
+                    input_prompt,
                 )
                 with st.expander("OpenAI Agent Result", expanded=True):
-                    st.markdown(
-                        f'<div style="background-color: rgba(0, 100, 0, 0.75); color: #ffffff; padding: 10px; border-radius: 5px;">{result1}</div>',
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(result1)
 
             with st.spinner("Llama 11B Agent processing..."):
                 result2 = read_figure(
@@ -102,12 +102,10 @@ def main():
                     input_abstract,
                     input_legend,
                     input_additional_info,
+                    input_prompt,
                 )
                 with st.expander("Llama 11B Agent Result", expanded=True):
-                    st.markdown(
-                        f'<div style="background-color: rgba(0, 100, 0, 0.75); color: #ffffff; padding: 10px; border-radius: 5px;">{result2}</div>',
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(result2)
                 print(result2)
                 
             with st.spinner("Llama 90B Agent processing..."):
@@ -117,12 +115,10 @@ def main():
                     input_abstract,
                     input_legend,
                     input_additional_info,
+                    input_prompt,
                 )
                 with st.expander("Llama 90B Agent Result", expanded=True):
-                    st.markdown(
-                        f'<div style="background-color: rgba(0, 100, 0, 0.75); color: #ffffff; padding: 10px; border-radius: 5px;">{result3}</div>',
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(result3)
 
             with st.spinner("RYZE Agent processing..."):
                 result4 = read_figure(
@@ -131,12 +127,12 @@ def main():
                     input_abstract,
                     input_legend,
                     input_additional_info,
+                    input_prompt,
                 )
                 with st.expander("RYZE Agent Result", expanded=True):
-                    st.markdown(
-                        f'<div style="background-color: rgba(0, 100, 0, 0.75); color: #ffffff; padding: 10px; border-radius: 5px;">{result4}</div>',
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(result4)
+        else:
+            st.error("Please upload an image before reading a figure.")
 
 
 if __name__ == "__main__":

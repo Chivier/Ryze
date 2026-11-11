@@ -88,6 +88,16 @@ class LoRAManager:
 
         # Add LoRA adapters
         model = get_peft_model(model, lora_config)
+        # AMP unscaling and optimizer states need FP32 trainable weights even
+        # when the frozen base is quantized or loaded in FP16.
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                parameter.data = parameter.data.float()
+        model.config.use_cache = False
+        # Reentrant checkpointing needs an input requiring gradients even though
+        # PEFT freezes the embedding weights.
+        if hasattr(model, 'enable_input_require_grads'):
+            model.enable_input_require_grads()
         model.print_trainable_parameters()
 
         return model, tokenizer
@@ -131,14 +141,19 @@ class LoRAManager:
         )
 
         # Load tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(base_model_path)
+        tokenizer_path = (lora_adapter_path if os.path.isfile(
+            os.path.join(lora_adapter_path, 'tokenizer_config.json')
+        ) else base_model_path)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
 
         # Load LoRA adapter
         model = PeftModel.from_pretrained(model, lora_adapter_path)
 
         # Merge LoRA weights
         logger.info("Merging LoRA weights...")
-        model = model.merge_and_unload()
+        model = model.merge_and_unload(safe_merge=True)
 
         # Save merged model
         logger.info(f"Saving merged model to: {output_path}")
@@ -172,7 +187,10 @@ class LoRAManager:
         )
 
         # Load tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(base_model_path)
+        tokenizer_path = (lora_adapter_path if os.path.isfile(
+            os.path.join(lora_adapter_path, 'tokenizer_config.json')
+        ) else base_model_path)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 

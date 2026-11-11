@@ -1,6 +1,7 @@
 """GRPO (Group Relative Policy Optimization) Trainer with LoRA"""
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM
 
+from ._policy_utils import _input_device, _masked_mean, _token_log_probs, _values
 from .dataset_loader import DatasetLoader
 from .lora_utils import LoRAManager
 
@@ -91,6 +93,7 @@ class RyzeGRPOTrainer:
             use_8bit=self.use_8bit,
             use_4bit=self.use_4bit
         )
+        self.device = _input_device(self.model)
 
         # Load reference model (frozen, no LoRA)
         if ref_model_path:
@@ -108,14 +111,13 @@ class RyzeGRPOTrainer:
         for param in self.ref_model.parameters():
             param.requires_grad = False
 
-        # Initialize value head (match model dtype)
+        # Keep the manually optimized value head in FP32.
         hidden_size = self.model.config.hidden_size
-        model_dtype = next(self.model.parameters()).dtype
         self.value_head = nn.Sequential(
             nn.Linear(hidden_size, hidden_size),
             nn.ReLU(),
             nn.Linear(hidden_size, 1)
-        ).to(device=self.device, dtype=model_dtype)
+        ).to(device=self.device, dtype=torch.float32)
 
         # Setup optimizer for both LoRA and value head
         optimizer_params = [
@@ -178,7 +180,7 @@ class RyzeGRPOTrainer:
 
         unique_groups = list(set(groups))
         for group_id in unique_groups:
-            mask = torch.tensor([g == group_id for g in groups], device=self.device)
+            mask = torch.tensor([g == group_id for g in groups], device=rewards.device)
             group_rewards = rewards[mask]
 
             if len(group_rewards) > 1:
@@ -192,194 +194,137 @@ class RyzeGRPOTrainer:
         return normalized_rewards
 
     def generate_samples(self, prompts: List[str]) -> Tuple[List[List[str]], torch.Tensor]:
-        """Generate multiple samples per prompt"""
+        """Generate responses and their unwarped sequence log probabilities."""
+        responses, _, _, mask, log_probs = self._generate_rollout(prompts)
+        sequence_log_probs = (log_probs * mask.to(log_probs.device)).sum(dim=-1)
+        return responses, sequence_log_probs.reshape(len(prompts), self.num_samples_per_prompt)
+
+    def _generate_rollout(self, prompts):
+        if not prompts or self.num_samples_per_prompt < 1 or self.micro_batch_size < 1:
+            raise ValueError("GRPO requires prompts and positive sample/micro-batch counts")
+        sequences = []
+        prompt_lengths = []
         all_responses = []
-        all_log_probs = []
-
-        for prompt in prompts:
-            prompt_responses = []
-            prompt_log_probs = []
-
-            # Generate multiple samples
-            for _ in range(self.num_samples_per_prompt):
+        self.model.eval()  # Dropout must not change old/current policy ratios.
+        with torch.no_grad():
+            for prompt in prompts:
                 inputs = self.tokenizer(
-                    prompt,
-                    return_tensors='pt',
-                    truncation=True,
-                    max_length=self.max_length
-                ).to(self.device)
-
-                with torch.no_grad():
-                    outputs = self.model.generate(
+                    prompt, return_tensors='pt', truncation=True, max_length=self.max_length
+                )
+                inputs = {key: value.to(_input_device(self.model)) for key, value in inputs.items()}
+                prompt_length = inputs['input_ids'].shape[1]
+                prompt_responses = []
+                for _ in range(self.num_samples_per_prompt):
+                    generated = self.model.generate(
                         **inputs,
                         max_new_tokens=self.max_new_tokens,
                         temperature=self.temperature,
                         do_sample=True,
-                        return_dict_in_generate=True,
-                        output_scores=True,
-                        pad_token_id=self.tokenizer.pad_token_id
-                    )
+                        pad_token_id=self.tokenizer.pad_token_id,
+                    )[0]
+                    if generated.numel() <= prompt_length:
+                        raise ValueError("The policy generated no completion tokens")
+                    # Keep the exact sampled IDs, including EOS, for every update.
+                    sequences.append(generated)
+                    prompt_lengths.append(prompt_length)
+                    prompt_responses.append(self.tokenizer.decode(
+                        generated[prompt_length:], skip_special_tokens=True
+                    ))
+                all_responses.append(prompt_responses)
 
-                    # Extract response
-                    prompt_length = inputs['input_ids'].shape[1]
-                    response_ids = outputs.sequences[0][prompt_length:]
-                    response = self.tokenizer.decode(response_ids, skip_special_tokens=True)
-                    prompt_responses.append(response)
-
-                    # Calculate log probabilities
-                    if hasattr(outputs, 'scores'):
-                        scores = torch.stack(outputs.scores, dim=1)
-                        log_probs = F.log_softmax(scores, dim=-1)
-                        selected_log_probs = log_probs[0, torch.arange(len(response_ids)), response_ids]
-                        prompt_log_probs.append(selected_log_probs.sum().item())
-                    else:
-                        prompt_log_probs.append(0.0)
-
-            all_responses.append(prompt_responses)
-            all_log_probs.append(torch.tensor(prompt_log_probs))
-
-        return all_responses, torch.stack(all_log_probs).to(self.device)
+            input_ids = torch.nn.utils.rnn.pad_sequence(
+                sequences, batch_first=True, padding_value=self.tokenizer.pad_token_id
+            )
+            lengths = torch.tensor([len(sequence) for sequence in sequences], device=input_ids.device)
+            positions = torch.arange(input_ids.shape[1], device=input_ids.device)
+            attention_mask = positions.unsqueeze(0) < lengths.unsqueeze(1)
+            starts = torch.tensor(prompt_lengths, device=input_ids.device)
+            completion_mask = attention_mask[:, 1:] & (positions[1:].unsqueeze(0) >= starts.unsqueeze(1))
+            old_log_probs = []
+            for start in range(0, len(sequences), self.micro_batch_size):
+                batch_ids = input_ids[start:start + self.micro_batch_size]
+                outputs = self.model(
+                    input_ids=batch_ids, attention_mask=attention_mask[start:start + self.micro_batch_size]
+                )
+                old_log_probs.append(_token_log_probs(outputs.logits, batch_ids))
+        return all_responses, input_ids, attention_mask, completion_mask, torch.cat(old_log_probs)
 
     def compute_advantages(self, rewards: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
         """Compute advantages using GAE or simple advantage"""
         advantages = rewards - values
         # Normalize advantages
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
         return advantages
 
     def grpo_step(self, batch: Dict[str, Any]) -> Dict[str, float]:
-        """Perform one GRPO optimization step"""
+        """Optimize sampled completion actions with within-prompt advantages."""
+        if self.micro_batch_size < 1 or self.grpo_epochs < 1:
+            raise ValueError("micro_batch_size and grpo_epochs must be positive")
         prompts = batch['prompt']
-
-        # Generate multiple samples per prompt
-        logger.info(f"Generating {self.num_samples_per_prompt} samples per prompt...")
-        responses_per_prompt, old_log_probs = self.generate_samples(prompts)
-
-        # Flatten responses and create group indices
-        all_responses = []
-        all_prompts = []
-        groups = []
-
-        for i, (prompt, responses) in enumerate(zip(prompts, responses_per_prompt)):
-            for response in responses:
-                all_responses.append(response)
-                all_prompts.append(prompt)
-                groups.append(i)
-
-        # Compute rewards
+        responses_per_prompt, input_ids, attention_mask, completion_mask, old_log_probs = self._generate_rollout(prompts)
+        all_responses = [response for responses in responses_per_prompt for response in responses]
+        all_prompts = [prompt for prompt in prompts for _ in range(self.num_samples_per_prompt)]
+        groups = [group for group in range(len(prompts)) for _ in range(self.num_samples_per_prompt)]
         rewards = self.compute_rewards(all_responses, all_prompts)
+        normalized_rewards = self.group_relative_rewards(rewards, groups).detach()
+        # GRPO uses group-relative rewards directly. Subtracting a learned critic
+        # invents a preference even for groups whose rewards are all identical.
+        advantages = normalized_rewards
 
-        # Apply group-relative reward normalization
-        normalized_rewards = self.group_relative_rewards(rewards, groups)
-
-        # Get values from value head
-        all_texts = [f"{p} {r}" for p, r in zip(all_prompts, all_responses)]
-        inputs = self.tokenizer(
-            all_texts,
-            return_tensors='pt',
-            truncation=True,
-            max_length=self.max_length,
-            padding=True
-        ).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model(**inputs, output_hidden_states=True)
-            last_hidden_states = outputs.hidden_states[-1]
-            # Use the last token's hidden state
-            last_token_hidden = last_hidden_states[:, -1, :]
-            values = self.value_head(last_token_hidden).squeeze()
-
-        # Compute advantages
-        advantages = self.compute_advantages(normalized_rewards, values)
-
-        # GRPO training loop
-        total_loss = 0
-        total_policy_loss = 0
-        total_value_loss = 0
-        total_kl = 0
-
-        for epoch in range(self.grpo_epochs):
-            # Shuffle data
-            indices = torch.randperm(len(all_responses))
-
-            for i in range(0, len(indices), self.micro_batch_size):
-                batch_indices = indices[i:i+self.micro_batch_size]
-
-                # Get batch data
-                batch_texts = [all_texts[idx] for idx in batch_indices]
-                batch_advantages = advantages[batch_indices]
-                batch_rewards = normalized_rewards[batch_indices]
-                batch_old_log_probs = old_log_probs.view(-1)[batch_indices]
-
-                # Forward pass
-                batch_inputs = self.tokenizer(
-                    batch_texts,
-                    return_tensors='pt',
-                    truncation=True,
-                    max_length=self.max_length,
-                    padding=True
-                ).to(self.device)
-
-                outputs = self.model(**batch_inputs, output_hidden_states=True)
-
-                # Get current values
-                last_hidden_states = outputs.hidden_states[-1]
-                last_token_hidden = last_hidden_states[:, -1, :]
-                current_values = self.value_head(last_token_hidden).squeeze(-1)
-
-                # Calculate current log probs (simplified) - compute in float32 for stability
-                logits = outputs.logits.float()
-                current_log_probs = F.log_softmax(logits, dim=-1).mean(dim=(1, 2))
-
-                # Compute KL divergence with reference model
-                with torch.no_grad():
-                    ref_outputs = self.ref_model(**batch_inputs)
-                    ref_logits = ref_outputs.logits.float()
-                    ref_log_probs = F.log_softmax(ref_logits, dim=-1).mean(dim=(1, 2))
-
-                kl_div = (current_log_probs - ref_log_probs).mean()
-
-                # Cast to float32 for loss computation
-                batch_advantages_f = batch_advantages.float()
-                batch_old_log_probs_f = batch_old_log_probs.float()
-
-                # Policy loss with clipping
-                ratio = torch.exp(current_log_probs - batch_old_log_probs_f)
-                policy_loss_1 = -batch_advantages_f * ratio
-                policy_loss_2 = -batch_advantages_f * torch.clamp(
-                    ratio, 1 - self.clip_range, 1 + self.clip_range
+        totals = {'loss': 0.0, 'policy_loss': 0.0, 'value_loss': 0.0, 'kl_divergence': 0.0}
+        num_updates = 0
+        for _ in range(self.grpo_epochs):
+            indices = torch.randperm(len(all_responses), device=input_ids.device)
+            for start in range(0, len(indices), self.micro_batch_size):
+                selected = indices[start:start + self.micro_batch_size]
+                batch_ids = input_ids[selected]
+                batch_attention = attention_mask[selected]
+                outputs = self.model(
+                    input_ids=batch_ids, attention_mask=batch_attention, output_hidden_states=True
                 )
-                policy_loss = torch.max(policy_loss_1, policy_loss_2).mean()
+                current_log_probs = _token_log_probs(outputs.logits, batch_ids)
+                mask = completion_mask[selected].to(current_log_probs.device)
+                old = old_log_probs[selected.to(old_log_probs.device)].to(current_log_probs.device)
+                batch_advantages = advantages[selected.to(advantages.device)].to(current_log_probs.device).unsqueeze(-1)
+                ratio = torch.exp(current_log_probs - old)
+                policy_loss = _masked_mean(torch.maximum(
+                    -batch_advantages * ratio,
+                    -batch_advantages * ratio.clamp(1 - self.clip_range, 1 + self.clip_range),
+                ), mask).mean()
 
-                # Value loss
-                value_loss = F.mse_loss(current_values.float(), batch_rewards.float())
+                with torch.no_grad():
+                    ref_device = _input_device(self.ref_model)
+                    ref_outputs = self.ref_model(
+                        input_ids=batch_ids.to(ref_device), attention_mask=batch_attention.to(ref_device)
+                    )
+                    ref_log_probs = _token_log_probs(ref_outputs.logits, batch_ids).to(current_log_probs.device)
+                log_ratio = ref_log_probs - current_log_probs
+                # Nonnegative sampled KL estimator, restricted to completion actions.
+                kl_div = _masked_mean(torch.exp(log_ratio) - log_ratio - 1, mask).mean()
 
-                # Total loss
-                loss = policy_loss + 0.5 * value_loss + self.kl_coef * kl_div
-
-                # Backward pass
+                # Preserve the saved auxiliary value head without allowing its
+                # regression objective to alter the critic-free GRPO policy.
+                current_values = _values(self.value_head, outputs.hidden_states[-1], batch_attention, detach=True)
+                targets = normalized_rewards[selected.to(normalized_rewards.device)].to(current_values.device)
+                value_loss = F.mse_loss(current_values.float(), targets.float())
+                loss = policy_loss + self.kl_coef * kl_div + 0.5 * value_loss.to(policy_loss.device)
                 self.optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(
-                    list(self.model.parameters()) + list(self.value_head.parameters()),
-                    1.0
+                    list(self.model.parameters()) + list(self.value_head.parameters()), 1.0
                 )
                 self.optimizer.step()
-
-                total_loss += loss.item()
-                total_policy_loss += policy_loss.item()
-                total_value_loss += value_loss.item()
-                total_kl += kl_div.item()
-
-        num_updates = (len(all_responses) // self.micro_batch_size) * self.grpo_epochs
+                num_updates += 1
+                for name, value in (
+                    ('loss', loss), ('policy_loss', policy_loss),
+                    ('value_loss', value_loss), ('kl_divergence', kl_div),
+                ):
+                    totals[name] += value.item()
 
         return {
-            'loss': total_loss / num_updates,
-            'policy_loss': total_policy_loss / num_updates,
-            'value_loss': total_value_loss / num_updates,
-            'kl_divergence': total_kl / num_updates,
+            **{name: total / num_updates for name, total in totals.items()},
             'mean_reward': rewards.mean().item(),
-            'mean_normalized_reward': normalized_rewards.mean().item()
+            'mean_normalized_reward': normalized_rewards.mean().item(),
         }
 
     def train(self, sft_model_path: str, grpo_data_path: str) -> Dict[str, Any]:
@@ -528,19 +473,30 @@ class RyzeGRPOTrainer:
                 data_path = inputs.get("grpo_data_path", "")
                 if not sft_model_path:
                     return TaskResult(status=TaskStatus.FAILED, error="No sft_model_path provided")
-                results = trainer.train(sft_model_path, data_path)
-                final_stats = results.get("training_stats", [{}])[-1]
-                return TaskResult(
-                    status=TaskStatus.COMPLETED,
-                    output=results,
-                    metrics={
-                        "loss": final_stats.get("loss", 0),
-                        "mean_reward": final_stats.get("mean_reward", 0),
-                    },
-                    artifacts=[
-                        results.get("final_lora_path", ""),
-                        results.get("merged_model_path", ""),
-                    ],
-                )
+                try:
+                    results = trainer.train(sft_model_path, data_path)
+                    final_stats = results.get("training_stats", [{}])[-1]
+                    return TaskResult(
+                        status=TaskStatus.COMPLETED,
+                        output=results,
+                        metrics={
+                            "loss": final_stats.get("loss", 0),
+                            "mean_reward": final_stats.get("mean_reward", 0),
+                        },
+                        artifacts=[
+                            results.get("final_lora_path", ""),
+                            results.get("merged_model_path", ""),
+                        ],
+                    )
+                finally:
+                    # The pipeline retains this task/trainer closure across stages.
+                    # Drop every GPU owner before the next stage loads its models.
+                    trainer.optimizer = None
+                    trainer.value_head = None
+                    trainer.model = None
+                    trainer.ref_model = None
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
         return GRPOTrainTask()

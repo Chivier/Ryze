@@ -640,9 +640,11 @@ body {
   <!-- ═══ Column 2: OCR → QA ═══ -->
   <section class="col col-mid">
     <!-- OCR Model Selector -->
-    <div class="section-label animate-in">Step 1 &mdash; Optical Character Recognition</div>
-    <div class="section-title animate-in delay-1">OCR Engine</div>
+    <div class="section-label animate-in">Step 1 &mdash; OXR Document Parsing</div>
+    <div class="section-title animate-in delay-1">OXR Service</div>
     <div class="pill-group animate-in delay-2" id="ocrPills"></div>
+    <p class="text-muted text-sm">Static demo with simulated results. Configure the OXR URL, API key and timeout in the Gradio app for real document parsing.</p>
+    <p class="text-sm">Powered by <a href="https://github.com/SoMarkAI/OXR" target="_blank" rel="noopener noreferrer">SoMark OXR</a>.</p>
 
     <!-- QA Generation LLM Selector -->
     <div class="section-label animate-in delay-2" style="margin-top:12px">QA Generation LLM</div>
@@ -788,7 +790,7 @@ const PDF_FILES = [
   { name: 'Epidemiology_COVID_Variants.pdf', size: '1.5 MB', status: 'ready' },
 ];
 
-const OCR_MODELS = ['GLM-OCR', 'Tesseract', 'PaddleOCR', 'EasyOCR', 'DocTR'];
+const OCR_MODELS = ['OXR'];
 const QA_LLMS = ['Qwen3-8B', 'GPT-4o', 'Claude-3.5', 'Llama-3-70B', 'DeepSeek-V3'];
 const RL_METHODS = ['PPO', 'DPO', 'GRPO', 'REINFORCE'];
 
@@ -817,7 +819,7 @@ const QA_PAIRS = [
 
 // ─── State ───
 let selectedFiles = new Set();
-let selectedOCR = 'GLM-OCR';
+let selectedOCR = 'OXR';
 let selectedQALlm = 'Qwen3-8B';
 let selectedRL = 'GRPO';
 let ocrDone = false;

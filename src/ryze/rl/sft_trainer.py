@@ -12,6 +12,7 @@ from transformers import (
     Trainer,
     TrainingArguments,
 )
+from transformers import default_data_collator
 
 from .dataset_loader import DatasetLoader
 
@@ -49,13 +50,15 @@ class RyzeSFTTrainer:
 
         self.model = AutoModelForCausalLM.from_pretrained(
             self.model_name,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            # Trainer supplies autocast; FP16 optimizer weights cannot be unscaled.
+            torch_dtype=torch.float32,
             device_map="auto" if torch.cuda.is_available() else None
         )
 
         # Enable gradient checkpointing for memory efficiency
         if hasattr(self.model, 'gradient_checkpointing_enable'):
             self.model.gradient_checkpointing_enable()
+        self.model.config.use_cache = False
 
         logger.info(f"Model loaded on {self.device}")
 
@@ -106,7 +109,8 @@ class RyzeSFTTrainer:
             args=training_args,
             train_dataset=data_loaders['train'].dataset,
             eval_dataset=data_loaders.get('val', {}).dataset if val_data_path else None,
-            tokenizer=self.tokenizer,
+            processing_class=self.tokenizer,
+            data_collator=default_data_collator,
         )
 
         # Train
@@ -145,6 +149,8 @@ class RyzeSFTTrainer:
 
         # Load SFT model
         self.tokenizer = AutoTokenizer.from_pretrained(sft_model_path)
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         self.model = AutoModelForCausalLM.from_pretrained(
             sft_model_path,
             torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
@@ -181,8 +187,8 @@ class RyzeSFTTrainer:
                     pad_token_id=self.tokenizer.pad_token_id
                 )
 
-            generated_text = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-            response = generated_text.split("Response:")[-1].strip()
+            response_ids = outputs[0, inputs['input_ids'].shape[1]:]
+            response = self.tokenizer.decode(response_ids, skip_special_tokens=True).strip()
 
             rl_dataset.append({
                 'instruction': instruction,
@@ -193,7 +199,7 @@ class RyzeSFTTrainer:
             })
 
         # Save RL dataset
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(rl_dataset, f, ensure_ascii=False, indent=2)
 

@@ -1,5 +1,7 @@
 """Tests for ryze.eval.metrics module."""
 
+import pytest
+
 from ryze.eval.metrics import MetricsCalculator
 
 
@@ -34,6 +36,15 @@ class TestRouge:
         assert 0.0 < scores["rouge-1"] < 1.0
 
 
+    def test_repeated_bigrams_do_not_exceed_one(self):
+        scores = MetricsCalculator.calculate_rouge("a a a a", "a a a a")
+        assert scores["rouge-2"] == pytest.approx(1.0)
+
+    def test_repeated_bigram_counts_use_total_occurrences(self):
+        scores = MetricsCalculator.calculate_rouge("a a a", "a a a a")
+        assert scores["rouge-2"] == pytest.approx(0.8)
+
+
 class TestExactMatch:
     def test_exact_match(self):
         score = MetricsCalculator.calculate_exact_match("Hello World", "hello world")
@@ -59,6 +70,11 @@ class TestBatchMetrics:
         assert "bleu_std" in metrics
 
 
+    def test_empty_batch_is_not_reported_as_nan_metrics(self):
+        with pytest.raises(ValueError, match="At least one"):
+            MetricsCalculator.calculate_all_metrics([], [])
+
+
 class TestDiversity:
     def test_diversity_metrics(self):
         texts = ["the cat sat on the mat", "dogs are friendly animals"]
@@ -67,3 +83,7 @@ class TestDiversity:
         assert "distinct-2" in metrics
         assert "avg_length" in metrics
         assert metrics["avg_length"] > 0
+
+    def test_empty_diversity_has_finite_zero_length(self):
+        metrics = MetricsCalculator.calculate_diversity_metrics([])
+        assert metrics == {"distinct-1": 0.0, "distinct-2": 0.0, "distinct-3": 0.0, "avg_length": 0.0}

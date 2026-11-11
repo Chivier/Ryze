@@ -11,7 +11,6 @@ from pathlib import Path
 # Add src to Python path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
-from ryze.ui.app_v2 import RyzeGradioAppV2
 
 
 def load_config(config_path: str) -> dict:
@@ -27,8 +26,8 @@ def check_dependencies():
         'transformers': 'transformers',
         'peft': 'peft',
         'torch': 'torch',
-        'pytesseract': 'pytesseract',
-        'fitz': 'PyMuPDF'
+        'httpx': 'httpx',
+        'pydantic': 'pydantic'
     }
 
     missing_packages = []
@@ -63,7 +62,7 @@ def check_dependencies():
     return True
 
 
-def setup_environment(config: dict):
+def setup_environment(config: dict, config_path: str):
     """Setup environment based on configuration"""
     # Create necessary directories
     dirs_to_create = [
@@ -139,11 +138,13 @@ def main():
         '--mode',
         type=str,
         choices=['local', 'distributed'],
-        default='local',
-        help='Execution mode: local or distributed (requires swarmpilot)'
+        default=None,
+        help='Execution mode (distributed is unavailable without a remote task transport)'
     )
 
     args = parser.parse_args()
+    if args.mode == 'distributed':
+        parser.error("Distributed UI execution is unavailable: no remote task transport is configured")
 
     # Check dependencies
     if not args.skip_deps_check:
@@ -152,31 +153,23 @@ def main():
             sys.exit(1)
         print("\n✅ All required dependencies are installed!\n")
 
-    # Load configuration
+
+    from ryze.config import RyzeConfig
+
     config_path = args.config
-    if not os.path.exists(config_path):
-        # Try default v2 config
-        config_path = 'configs/default_config_v2.json'
+    try:
+        config = RyzeConfig.model_validate(load_config(config_path)).model_dump()
+    except (OSError, ValueError) as exc:
+        parser.error(f"Cannot load configuration {config_path}: {exc}")
 
-        if not os.path.exists(config_path):
-            print(f"Configuration file not found: {config_path}")
-            print("Creating default v2 configuration...")
 
-            # Create default v2 config
-            from configs.default_config_v2 import create_default_config
-            os.makedirs('configs', exist_ok=True)
-            create_default_config(config_path)
-
-    config = load_config(config_path)
-
-    # Apply mode override
-    if args.mode == 'distributed':
-        if 'cluster' not in config:
-            config['cluster'] = {}
-        config['cluster']['mode'] = 'distributed'
+    if args.mode is not None:
+        config['cluster']['mode'] = args.mode
+    if config['cluster'].get('mode', 'local') != 'local':
+        parser.error("Distributed UI execution is unavailable: no remote task transport is configured")
 
     # Setup environment
-    setup_environment(config)
+    setup_environment(config, config_path)
 
     # Override config with command line arguments
     ui_config = config['ui']
@@ -191,7 +184,9 @@ def main():
         logging.getLogger().setLevel(logging.DEBUG)
 
     # Create and launch app
-    app = RyzeGradioAppV2(config=ui_config)
+    from ryze.ui.app_v2 import RyzeGradioAppV2
+
+    app = RyzeGradioAppV2(config=config)
 
     print("=" * 60)
     print("🚀 Launching Ryze-ACL Pipeline v2")

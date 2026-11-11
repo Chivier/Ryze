@@ -44,6 +44,8 @@ class PyLetManager:
         reqs: Any,
     ) -> dict[str, Any]:
         """Deploy a training job via PyLet and return instance info."""
+        if task.task_id in self._active_instances:
+            raise ClusterError(f"An instance is already active for task {task.task_id}")
         client = self._ensure_client()
         try:
             instance = await asyncio.wait_for(
@@ -69,14 +71,18 @@ class PyLetManager:
             raise ClusterError(f"Failed to acquire instance: {e}")
 
     async def release_instance(self, task_id: str) -> bool:
-        """Release/stop an instance."""
-        client = self._ensure_client()
-        instance = self._active_instances.pop(task_id, None)
+        """Release an instance, retaining its allocation until cancellation succeeds."""
+        instance = self._active_instances.get(task_id)
         if not instance:
             logger.warning("No active instance for task %s", task_id)
             return False
         try:
-            await client.cancel(instance_id=instance["instance_id"])
+            client = self._ensure_client()
+            cancelled = await client.cancel(instance_id=instance["instance_id"])
+            if cancelled is False:
+                logger.error("Cluster refused to release instance for task %s", task_id)
+                return False
+            self._active_instances.pop(task_id)
             logger.info("Released instance for task %s", task_id)
             return True
         except Exception as e:
@@ -93,7 +99,8 @@ class PyLetManager:
         This enables dynamic resource reallocation between pipeline stages.
         """
         logger.info("Switching from task %s to %s", from_task_id, to_task.task_id)
-        await self.release_instance(from_task_id)
+        if not await self.release_instance(from_task_id):
+            raise ClusterError(f"Cannot switch task: failed to release {from_task_id}")
         reqs = to_task.resource_requirements()
         return await self.acquire_instance(to_task, reqs)
 
@@ -120,8 +127,8 @@ class PyLetManager:
 
     async def health_check(self) -> dict[str, Any]:
         """Check cluster health."""
-        client = self._ensure_client()
         try:
+            client = self._ensure_client()
             status = await asyncio.wait_for(
                 client.health(),
                 timeout=10,

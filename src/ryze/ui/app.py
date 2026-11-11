@@ -20,17 +20,20 @@ class RyzeGradioApp:
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         self.config = config or {}
-        self.title = self.config.get('title', 'Ryze-ACL Pipeline')
-        self.theme = self.config.get('theme', 'default')
+        if self.config.get('cluster', {}).get('mode', 'local') != 'local':
+            raise ValueError("Distributed UI execution requires an unavailable remote task transport")
+        self.ui_config = self.config.get('ui', {})
+        self.title = self.ui_config.get('title', 'Ryze-ACL Pipeline')
+        self.theme = self.ui_config.get('theme', 'default')
 
         # Initialize tabs
-        self.data_tab = DataTab()
-        self.training_tab = TrainingTab()
-        self.evaluation_tab = EvaluationTab()
+        self.data_tab = DataTab(self.config.get('data_processing'))
+        self.training_tab = TrainingTab(self.config.get('training'))
+        self.evaluation_tab = EvaluationTab(self.config.get('evaluation'))
 
     def create_interface(self) -> gr.Blocks:
         """Create the main Gradio interface"""
-        with gr.Blocks(title=self.title, theme=self.theme) as app:
+        with gr.Blocks(title=self.title) as app:
             # Header
             gr.Markdown("""
             # 🚀 Ryze-ACL Pipeline
@@ -63,7 +66,7 @@ class RyzeGradioApp:
 
                     ### 1. Ryze Data Module
                     - **Input**: PDF files
-                    - **Processing**: OCR using Tesseract/PyMuPDF
+                    - **Processing**: OXR service (`POST /parse/sync`) to Markdown and JSON
                     - **Output**: Markdown files and SFT datasets
 
                     ### 2. Ryze RL Module
@@ -86,7 +89,7 @@ class RyzeGradioApp:
 
                     ### Requirements
                     - CUDA-capable GPU recommended for training
-                    - Tesseract OCR installed for PDF processing
+                    - A running OXR service for PDF processing (default `http://127.0.0.1:8000/v1`)
                     - Sufficient disk space for model checkpoints
 
                     ### Configuration
@@ -99,12 +102,13 @@ class RyzeGradioApp:
 
                 with gr.Tab("⚙️ Settings"):
                     gr.Markdown("## Pipeline Settings")
+                    gr.Markdown("Set `CUDA_VISIBLE_DEVICES` and `HF_HOME` before starting the app to select GPUs and model cache.")
 
                     with gr.Row():
                         output_base = gr.Textbox(
                             label="Base Output Directory",
-                            value="./output",
-                            info="Root directory for all outputs"
+                            value=self.data_tab.config['output_base'],
+                            info="Output directory for subsequent PDF processing"
                         )
                         log_level = gr.Dropdown(
                             choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -112,49 +116,33 @@ class RyzeGradioApp:
                             label="Logging Level"
                         )
 
-                    with gr.Row():
-                        gpu_device = gr.Number(
-                            value=0,
-                            label="GPU Device ID",
-                            info="CUDA device to use (-1 for CPU)"
-                        )
-                        cache_dir = gr.Textbox(
-                            label="Model Cache Directory",
-                            value="~/.cache/huggingface",
-                            info="Directory for caching downloaded models"
-                        )
-
-                    save_settings_btn = gr.Button("💾 Save Settings")
+                    save_settings_btn = gr.Button("Apply Settings")
                     settings_status = gr.Textbox(label="Status", lines=2)
 
-                    def save_settings(output_dir, log_lvl, gpu_id, cache):
+                    def save_settings(output_dir, log_lvl):
                         try:
                             # Update logging level
                             logging.getLogger().setLevel(getattr(logging, log_lvl))
 
                             # Create directories if they don't exist
                             os.makedirs(output_dir, exist_ok=True)
-                            os.makedirs(os.path.expanduser(cache), exist_ok=True)
 
-                            # Set environment variables
-                            os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
-                            os.environ['HF_HOME'] = os.path.expanduser(cache)
-
-                            return "Settings saved successfully!"
+                            self.data_tab.config['output_base'] = output_dir
+                            return "Settings applied to subsequent PDF processing."
 
                         except Exception as e:
                             return f"Failed to save settings: {str(e)}"
 
                     save_settings_btn.click(
                         fn=save_settings,
-                        inputs=[output_base, log_level, gpu_device, cache_dir],
+                        inputs=[output_base, log_level],
                         outputs=[settings_status]
                     )
 
             # Footer
             gr.Markdown("""
             ---
-            **Ryze-ACL Pipeline** | Version 0.1.0 | [GitHub](https://github.com/yourusername/Ryze-ACL)
+            **Ryze Pipeline** | Version 0.3.0 | [Powered by SoMark OXR](https://github.com/SoMarkAI/OXR)
             """)
 
         return app
@@ -165,11 +153,16 @@ class RyzeGradioApp:
 
         # Default launch parameters
         launch_params = {
+            'theme': self.theme,
             'server_name': '0.0.0.0',
             'server_port': 7860,
             'share': False,
             'inbrowser': True
         }
+        server_config = self.ui_config.get('server', {})
+        for key, value in server_config.items():
+            launch_key = {'host': 'server_name', 'port': 'server_port'}.get(key, key)
+            launch_params[launch_key] = value
 
         # Update with any provided parameters
         launch_params.update(kwargs)

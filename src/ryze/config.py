@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -12,9 +13,17 @@ from .exceptions import ConfigError
 
 
 class OCRConfig(BaseModel):
-    language: str = "eng+chi_sim"
-    dpi: int = 300
-    use_gpu: bool = False
+    """OXR parsing service; model dependencies live outside the training process."""
+
+    model_config = {"extra": "forbid"}
+
+    base_url: str = Field(
+        default_factory=lambda: os.environ.get("OXR_BASE_URL", "http://127.0.0.1:8000/v1"),
+        pattern=r"^https?://[^\s]+$",
+    )
+    api_key: str = Field(default_factory=lambda: os.environ.get("OXR_API_KEY", "dummy"), repr=False)
+    timeout: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
 
 
 class DatasetConfig(BaseModel):

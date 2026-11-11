@@ -17,8 +17,8 @@ class ProgressTracker:
         self._callback = callback
 
     def update(self, steps: int = 1, message: str = "") -> None:
-        self.current_step = min(self.current_step + steps, self.total_steps)
-        progress = self.current_step / self.total_steps
+        self.current_step = max(0, min(self.current_step + steps, self.total_steps))
+        progress = self.progress
         if self._callback:
             self._callback(progress, message)
         logger.debug("Progress: %.1f%% - %s", progress * 100, message)

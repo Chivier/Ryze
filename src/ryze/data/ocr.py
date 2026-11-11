@@ -1,15 +1,14 @@
-"""PDF OCR Processor for Ryze Data Module"""
+"""PDF parsing through an independently deployed OXR document service."""
 from __future__ import annotations
 
-import io
+import json
 import logging
-import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-import fitz  # PyMuPDF
-import pytesseract
-from PIL import Image
+import httpx
+
+from ..config import OCRConfig
 
 if TYPE_CHECKING:
     from ..core.task import RyzeTask
@@ -18,96 +17,66 @@ logger = logging.getLogger(__name__)
 
 
 class PDFOCRProcessor:
-    """Process PDF files to extract text and convert to markdown format"""
+    """Upload PDFs to OXR and preserve its Markdown and structured layout output."""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
-        self.config = config or {}
-        self.dpi = self.config.get('dpi', 300)
-        self.language = self.config.get('language', 'eng+chi_sim')
-        self.use_gpu = self.config.get('use_gpu', False)
-
-    def pdf_to_images(self, pdf_path: str) -> List[Image.Image]:
-        """Convert PDF pages to images"""
-        images = []
-        pdf_document = fitz.open(pdf_path)
-
-        for page_num in range(len(pdf_document)):
-            page = pdf_document[page_num]
-            mat = fitz.Matrix(self.dpi/72, self.dpi/72)
-            pix = page.get_pixmap(matrix=mat)
-            img_data = pix.tobytes("png")
-            img = Image.open(io.BytesIO(img_data))
-            images.append(img)
-
-        pdf_document.close()
-        return images
-
-    def ocr_image(self, image: Image.Image) -> str:
-        """Perform OCR on an image"""
-        try:
-            text = pytesseract.image_to_string(
-                image,
-                lang=self.language,
-                config='--psm 6'  # Uniform block of text
-            )
-            return text
-        except Exception as e:
-            logger.error(f"OCR failed: {str(e)}")
-            return ""
-
-    def text_to_markdown(self, text: str) -> str:
-        """Convert plain text to markdown format"""
-        # Basic markdown formatting
-        lines = text.split('\n')
-        markdown_lines = []
-
-        for line in lines:
-            line = line.strip()
-            if not line:
-                markdown_lines.append('')
-                continue
-
-            # Simple heuristics for headers
-            if line.isupper() and len(line) < 50:
-                markdown_lines.append(f"## {line}")
-            elif line.endswith(':'):
-                markdown_lines.append(f"### {line}")
-            else:
-                markdown_lines.append(line)
-
-        return '\n'.join(markdown_lines)
+        self.config = OCRConfig.model_validate(config or {})
 
     def process_pdf(self, pdf_path: str, output_dir: str) -> Dict[str, Any]:
-        """Main processing function"""
-        pdf_name = Path(pdf_path).stem
-        output_path = os.path.join(output_dir, f"{pdf_name}.md")
+        """Parse a PDF; transport, API, and invalid-output failures propagate."""
+        pdf = Path(pdf_path)
+        if not pdf.is_file():
+            raise FileNotFoundError(f"PDF file not found: {pdf}")
 
-        logger.info(f"Processing PDF: {pdf_path}")
+        logger.info("Parsing PDF with OXR: %s", pdf)
+        # OXR requires repeated output_formats form fields, not a JSON body.
+        # Do not follow redirects: the upload may contain private documents.
+        with httpx.Client(timeout=self.config.timeout, follow_redirects=False) as client:
+            with pdf.open("rb") as source:
+                response = client.post(
+                    f"{self.config.base_url.rstrip('/')}/parse/sync",
+                    data={
+                        "api_key": self.config.api_key,
+                        "output_formats": ["markdown", "json"],
+                        "element_formats": json.dumps({"image": "none", "table": "markdown"}),
+                    },
+                    files={"file": (pdf.name, source, "application/pdf")},
+                )
+            response.raise_for_status()
+            payload = response.json()
 
-        # Convert PDF to images
-        images = self.pdf_to_images(pdf_path)
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            message = payload.get("message", "Invalid response") if isinstance(payload, dict) else "Invalid response"
+            raise RuntimeError(f"OXR parsing failed: {message}")
+        data = payload.get("data")
+        if not isinstance(data, dict) or data.get("error"):
+            raise RuntimeError(f"OXR parsing failed: {data.get('error') if isinstance(data, dict) else 'Missing data'}")
+        result = data.get("result")
+        outputs = result.get("outputs") if isinstance(result, dict) else None
+        if not isinstance(outputs, dict):
+            raise ValueError("OXR response is missing result.outputs")
+        markdown = outputs.get("markdown")
+        document = outputs.get("json")
+        if not isinstance(markdown, str) or not markdown.strip():
+            raise ValueError("OXR returned no Markdown content")
+        if not isinstance(document, dict) or not isinstance(document.get("pages"), list):
+            raise ValueError("OXR response is missing JSON layout pages")
 
-        # Perform OCR on each page
-        all_text = []
-        for i, image in enumerate(images):
-            logger.info(f"Processing page {i+1}/{len(images)}")
-            text = self.ocr_image(image)
-            all_text.append(f"<!-- Page {i+1} -->\n{text}")
-
-        # Combine and convert to markdown
-        combined_text = '\n\n'.join(all_text)
-        markdown_text = self.text_to_markdown(combined_text)
-
-        # Save markdown file
-        os.makedirs(output_dir, exist_ok=True)
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write(markdown_text)
-
+        directory = Path(output_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        markdown_path = directory / f"{pdf.stem}.md"
+        json_path = directory / f"{pdf.stem}.json"
+        markdown_path.write_text(markdown, encoding="utf-8")
+        json_path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
         return {
-            'pdf_path': pdf_path,
-            'output_path': output_path,
-            'page_count': len(images),
-            'status': 'success'
+            "pdf_path": str(pdf),
+            "output_path": str(markdown_path),
+            "markdown_dir": str(directory),
+            "json_path": str(json_path),
+            "page_count": len(document["pages"]),
+            "metadata": data.get("metadata", {}),
+            "warnings": payload.get("warnings", []),
+            "status": "success",
         }
 
     def as_task(self, pdf_path: str = "", output_dir: str = "./output/markdown") -> RyzeTask:
@@ -121,7 +90,7 @@ class PDFOCRProcessor:
                 super().__init__(
                     task_type=TaskType.OCR,
                     inputs={"pdf_path": pdf_path, "output_dir": output_dir},
-                    name=f"OCR: {Path(pdf_path).name}" if pdf_path else "OCR",
+                    name=f"OXR: {Path(pdf_path).name}" if pdf_path else "OXR Parsing",
                 )
 
             def resource_requirements(self) -> ResourceRequirement:
@@ -136,7 +105,11 @@ class PDFOCRProcessor:
                 out = inputs.get("output_dir", self.inputs.get("output_dir", "./output/markdown"))
                 result = processor.process_pdf(pdf, out)
                 if result.get("status") == "success":
-                    return TaskResult(status=TaskStatus.COMPLETED, output=result)
+                    return TaskResult(
+                        status=TaskStatus.COMPLETED,
+                        output=result,
+                        artifacts=[result["output_path"], result["json_path"]],
+                    )
                 return TaskResult(status=TaskStatus.FAILED, error="OCR processing failed", output=result)
 
         return OCRTask(pdf_path, output_dir)

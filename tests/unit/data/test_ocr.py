@@ -1,103 +1,74 @@
-"""Tests for ryze.data.ocr module."""
+"""Behavioral contracts for OXR parsing and failure propagation."""
 
-from unittest.mock import MagicMock, patch
+import json
+from pathlib import Path
 
+import httpx
+import pytest
+import respx
 
-class TestPDFOCRProcessor:
-    @patch("ryze.data.ocr.fitz")
-    def test_pdf_to_images(self, mock_fitz):
-        from ryze.data.ocr import PDFOCRProcessor
-
-        # Setup mock PDF
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_pix = MagicMock()
-        mock_pix.tobytes.return_value = _make_png_bytes()
-        mock_page.get_pixmap.return_value = mock_pix
-        mock_doc.__len__ = lambda self: 2
-        mock_doc.__iter__ = lambda self: iter([mock_page, mock_page])
-        mock_doc.__getitem__ = lambda self, i: mock_page
-        mock_fitz.open.return_value = mock_doc
-        mock_fitz.Matrix = MagicMock()
-
-        processor = PDFOCRProcessor({"dpi": 150})
-        images = processor.pdf_to_images("test.pdf")
-        assert len(images) == 2
-        mock_fitz.open.assert_called_once_with("test.pdf")
-
-    @patch("ryze.data.ocr.pytesseract")
-    def test_ocr_image(self, mock_tess):
-        from ryze.data.ocr import PDFOCRProcessor
-
-        mock_tess.image_to_string.return_value = "Hello world"
-        processor = PDFOCRProcessor()
-        result = processor.ocr_image(MagicMock())
-        assert result == "Hello world"
-        mock_tess.image_to_string.assert_called_once()
-
-    @patch("ryze.data.ocr.pytesseract")
-    def test_ocr_image_failure(self, mock_tess):
-        from ryze.data.ocr import PDFOCRProcessor
-
-        mock_tess.image_to_string.side_effect = RuntimeError("OCR failed")
-        processor = PDFOCRProcessor()
-        result = processor.ocr_image(MagicMock())
-        assert result == ""
-
-    def test_text_to_markdown_headers(self):
-        from ryze.data.ocr import PDFOCRProcessor
-
-        processor = PDFOCRProcessor()
-        text = "INTRODUCTION\nSome content\nSection:"
-        md = processor.text_to_markdown(text)
-        assert "## INTRODUCTION" in md
-        assert "### Section:" in md
-
-    def test_text_to_markdown_empty_lines(self):
-        from ryze.data.ocr import PDFOCRProcessor
-
-        processor = PDFOCRProcessor()
-        md = processor.text_to_markdown("line1\n\nline2")
-        assert "line1" in md
-        assert "line2" in md
-
-    @patch("ryze.data.ocr.fitz")
-    @patch("ryze.data.ocr.pytesseract")
-    def test_process_pdf(self, mock_tess, mock_fitz, tmp_path):
-        from ryze.data.ocr import PDFOCRProcessor
-
-        # Mock PDF with 1 page
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_pix = MagicMock()
-        mock_pix.tobytes.return_value = _make_png_bytes()
-        mock_page.get_pixmap.return_value = mock_pix
-        mock_doc.__len__ = lambda self: 1
-        mock_doc.__getitem__ = lambda self, i: mock_page
-        mock_fitz.open.return_value = mock_doc
-        mock_fitz.Matrix = MagicMock()
-        mock_tess.image_to_string.return_value = "OCR text content"
-
-        processor = PDFOCRProcessor({"dpi": 150})
-        result = processor.process_pdf("test.pdf", str(tmp_path))
-        assert result["status"] == "success"
-        assert result["page_count"] == 1
-        assert (tmp_path / "test.md").exists()
+from ryze.core.task import TaskStatus
+from ryze.data.ocr import PDFOCRProcessor
 
 
-def _make_png_bytes():
-    """Create minimal valid PNG bytes."""
-    import struct
-    import zlib
+@pytest.fixture
+def pdf(tmp_path):
+    path = tmp_path / "document.pdf"
+    path.write_bytes(b"%PDF-1.4\n%%EOF")
+    return path
 
-    def chunk(chunk_type, data):
-        c = chunk_type + data
-        crc = struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
-        return struct.pack(">I", len(data)) + c + crc
 
-    sig = b"\x89PNG\r\n\x1a\n"
-    ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-    raw = zlib.compress(b"\x00\x00\x00\x00")
-    idat = chunk(b"IDAT", raw)
-    iend = chunk(b"IEND", b"")
-    return sig + ihdr + idat + iend
+@pytest.fixture
+def oxr_payload():
+    return {
+        "code": 0,
+        "message": "success",
+        "warnings": [],
+        "data": {
+            "task_id": "parse-1",
+            "error": None,
+            "result": {
+                "file_name": "document.pdf",
+                "outputs": {
+                    "markdown": "# 科学\n\n$x_i * y$\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```python\nx_y = 2 * 3\n```",
+                    "json": {"pages": [{"page_num": 0, "blocks": [{"type": "Formula", "content": "$x_i * y$", "bbox": [1, 2, 3, 4]}]}]},
+                },
+            },
+            "metadata": {"page_num": 1, "file_type": ".pdf"},
+        },
+    }
+
+
+@respx.mock
+def test_preserves_structured_document(pdf, tmp_path, oxr_payload):
+    respx.post("http://oxr.test/v1/parse/sync").respond(json=oxr_payload)
+    result = PDFOCRProcessor({"base_url": "http://oxr.test/v1/"}).process_pdf(str(pdf), str(tmp_path / "parsed"))
+    outputs = oxr_payload["data"]["result"]["outputs"]
+    assert Path(result["output_path"]).read_text() == outputs["markdown"]
+    assert json.loads(Path(result["json_path"]).read_text()) == outputs["json"]
+    assert result["page_count"] == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 1137, "message": "Model unavailable", "data": None},
+    {"code": 0, "data": {"error": "Page failed"}},
+    {"code": 0, "data": {"result": {"outputs": {"markdown": "", "json": {"pages": []}}}}},
+    {"code": 0, "data": {"result": {"outputs": {"markdown": "hello"}}}},
+])
+@respx.mock
+def test_invalid_parse_cannot_succeed_or_write_artifacts(pdf, tmp_path, payload):
+    respx.post("http://oxr.test/v1/parse/sync").respond(json=payload)
+    output = tmp_path / "parsed"
+    task = PDFOCRProcessor({"base_url": "http://oxr.test/v1"}).as_task(str(pdf), str(output))
+    result = task.run()
+    assert result.status == TaskStatus.FAILED
+    assert not output.exists()
+
+
+@respx.mock
+def test_transport_failure_is_not_empty_success(pdf, tmp_path):
+    respx.post("http://oxr.test/v1/parse/sync").mock(side_effect=httpx.ReadTimeout("Model timed out"))
+    task = PDFOCRProcessor({"base_url": "http://oxr.test/v1"}).as_task(str(pdf), str(tmp_path / "parsed"))
+    result = task.run()
+    assert result.status == TaskStatus.FAILED
+    assert "timed out" in result.error

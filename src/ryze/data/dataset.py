@@ -23,6 +23,10 @@ class SFTDatasetGenerator:
         self.instruction_templates = self.config.get('instruction_templates', self._get_default_templates())
         self.min_text_length = self.config.get('min_text_length', 50)
         self.max_text_length = self.config.get('max_text_length', 2048)
+        if self.min_text_length < 1 or self.max_text_length < self.min_text_length:
+            raise ValueError("Text lengths must satisfy 1 <= min_text_length <= max_text_length")
+        if not self.instruction_templates:
+            raise ValueError("At least one instruction template is required")
 
     def _get_default_templates(self) -> List[str]:
         """Default instruction templates"""
@@ -40,28 +44,22 @@ class SFTDatasetGenerator:
         ]
 
     def chunk_text(self, text: str, chunk_size: int = 1024) -> List[str]:
-        """Split text into chunks of appropriate size"""
-        words = text.split()
+        """Bound chunks by characters, retaining Markdown and unspaced CJK text."""
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
         chunks = []
-        current_chunk = []
-        current_length = 0
-
-        for word in words:
-            current_chunk.append(word)
-            current_length += len(word) + 1
-
-            if current_length >= chunk_size:
-                chunk_text = ' '.join(current_chunk)
-                if len(chunk_text) >= self.min_text_length:
-                    chunks.append(chunk_text)
-                current_chunk = []
-                current_length = 0
-
-        if current_chunk:
-            chunk_text = ' '.join(current_chunk)
-            if len(chunk_text) >= self.min_text_length:
-                chunks.append(chunk_text)
-
+        remaining = text.strip()
+        while remaining:
+            end = min(chunk_size, len(remaining))
+            if end < len(remaining):
+                # Prefer a natural boundary without producing tiny chunks.
+                boundary = max(remaining.rfind("\n", end // 2, end), remaining.rfind(" ", end // 2, end))
+                if boundary > 0:
+                    end = boundary
+            chunk = remaining[:end].strip()
+            if len(chunk) >= self.min_text_length:
+                chunks.append(chunk)
+            remaining = remaining[end:].lstrip()
         return chunks
 
     def generate_qa_pairs(self, text: str) -> List[Dict[str, str]]:
@@ -77,8 +75,7 @@ class SFTDatasetGenerator:
             # Generate instruction-response pairs
             instruction = random.choice(self.instruction_templates)
 
-            # Create a simple response based on the chunk
-            # In a real implementation, you might use an LLM to generate better responses
+            # Rule-based extractive targets, not LLM-generated QA answers.
             response = self._generate_response(chunk, instruction)
 
             qa_pairs.append({
@@ -90,9 +87,7 @@ class SFTDatasetGenerator:
         return qa_pairs
 
     def _generate_response(self, text: str, instruction: str) -> str:
-        """Generate a response based on the instruction"""
-        # This is a simplified version. In production, you might want to use
-        # an LLM or more sophisticated NLP techniques
+        """Create an extractive target using sentence selection or truncation."""
 
         sentences = text.split('.')
         sentences = [s.strip() for s in sentences if s.strip()]
@@ -122,11 +117,8 @@ class SFTDatasetGenerator:
         with open(markdown_path, 'r', encoding='utf-8') as f:
             content = f.read()
 
-        # Remove markdown formatting for cleaner text
-        # Simple removal of common markdown elements
-        content = content.replace('##', '').replace('###', '')
-        content = content.replace('*', '').replace('_', '')
-        content = content.replace('<!-- ', '').replace(' -->', '')
+        # OXR Markdown carries formulas, code, tables, and identifiers. Removing
+        # '*' or '_' corrupts their meaning; pass the content through unchanged.
 
         return self.generate_qa_pairs(content)
 
@@ -143,18 +135,20 @@ class SFTDatasetGenerator:
             all_qa_pairs.extend(qa_pairs)
             processed_files += 1
 
+        if not all_qa_pairs:
+            raise ValueError("No training samples generated from Markdown documents")
+
         # Split into train/validation sets
         random.shuffle(all_qa_pairs)
-        split_idx = int(len(all_qa_pairs) * 0.9)
+        split_idx = max(1, int(len(all_qa_pairs) * 0.9))
         train_data = all_qa_pairs[:split_idx]
         val_data = all_qa_pairs[split_idx:]
 
         # Save datasets
-        output_dir = os.path.dirname(output_path)
-        os.makedirs(output_dir, exist_ok=True)
-
-        train_path = output_path.replace('.json', '_train.json')
-        val_path = output_path.replace('.json', '_val.json')
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        train_path = str(output.with_name(f"{output.stem}_train.json"))
+        val_path = str(output.with_name(f"{output.stem}_val.json"))
 
         with open(train_path, 'w', encoding='utf-8') as f:
             json.dump(train_data, f, ensure_ascii=False, indent=2)
@@ -173,7 +167,7 @@ class SFTDatasetGenerator:
         }
 
         # Save metadata
-        metadata_path = output_path.replace('.json', '_metadata.json')
+        metadata_path = str(output.with_name(f"{output.stem}_metadata.json"))
         with open(metadata_path, 'w', encoding='utf-8') as f:
             json.dump(metadata, f, ensure_ascii=False, indent=2)
 
@@ -189,7 +183,7 @@ class SFTDatasetGenerator:
             def __init__(self, markdown_dir: str, output_path: str):
                 super().__init__(
                     task_type=TaskType.DATASET_GEN,
-                    inputs={"markdown_dir": markdown_dir, "output_path": output_path},
+                    inputs={"markdown_dir": markdown_dir, "dataset_output_path": output_path},
                     name="Dataset Generation",
                 )
 
@@ -200,14 +194,20 @@ class SFTDatasetGenerator:
                 return True  # Inputs may come from upstream task
 
             def execute(self, inputs: dict) -> TaskResult:
-                md_dir = inputs.get("markdown_dir") or inputs.get("output_path", "")
-                if md_dir.endswith(".md"):
-                    md_dir = str(Path(md_dir).parent)
-                out = inputs.get("output_path") or os.path.join(md_dir, "dataset.json")
+                md_dir = inputs.get("markdown_dir") or self.inputs["markdown_dir"]
+                if not md_dir:
+                    source = Path(inputs.get("output_path", ""))
+                    md_dir = str(source.parent) if source.suffix == ".md" else str(source)
+                out = inputs.get("dataset_output_path") or self.inputs["dataset_output_path"]
+                if not out:
+                    out = str(Path(md_dir).parent / "dataset" / "dataset.json")
                 metadata = generator.create_dataset(md_dir, out)
                 return TaskResult(
                     status=TaskStatus.COMPLETED,
-                    output=metadata,
+                    output={
+                        **metadata,
+                        "val_path": metadata["val_path"] if metadata["val_samples"] else None,
+                    },
                     artifacts=[metadata.get("train_path", ""), metadata.get("val_path", "")],
                 )
 

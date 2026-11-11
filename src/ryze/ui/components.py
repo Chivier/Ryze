@@ -5,6 +5,7 @@ from datetime import datetime
 
 import gradio as gr
 
+from ..config import RyzeConfig
 from ..data import RyzeDataProcessor
 from ..eval import RyzeEvaluator
 from ..rl import RyzeRLTrainer, RyzeSFTTrainer
@@ -12,16 +13,36 @@ from ..rl import RyzeRLTrainer, RyzeSFTTrainer
 logger = logging.getLogger(__name__)
 
 
+def _file_path(value):
+    """Normalize Gradio filepath strings, FileData and legacy upload objects."""
+    if isinstance(value, (str, os.PathLike)):
+        return os.fspath(value)
+    if isinstance(value, dict):
+        path = value.get('path') or value.get('name')
+    else:
+        path = getattr(value, 'path', None) or getattr(value, 'name', None)
+    if not path:
+        raise ValueError("Uploaded file has no local path")
+    return os.fspath(path)
+
+
 class DataTab:
     """Data processing tab component"""
 
-    def __init__(self):
+    def __init__(self, config=None):
+        self.config = RyzeConfig().data_processing.model_dump()
+        for key, value in (config or {}).items():
+            if key in ('ocr', 'dataset'):
+                self.config[key].update(value)
+            else:
+                self.config[key] = value
         self.processor = None
 
     def create_interface(self) -> gr.Column:
         """Create the data processing interface"""
         with gr.Column():
             gr.Markdown("## 📄 PDF Processing & Dataset Generation")
+            gr.Markdown("Powered by [SoMark OXR](https://github.com/SoMarkAI/OXR).")
 
             with gr.Row():
                 pdf_input = gr.File(
@@ -37,17 +58,19 @@ class DataTab:
                 )
 
             with gr.Row():
-                ocr_lang = gr.Dropdown(
-                    choices=["eng", "chi_sim", "eng+chi_sim", "jpn", "kor"],
-                    value="eng+chi_sim",
-                    label="OCR Language"
+                ocr_base_url = gr.Textbox(
+                    value=self.config['ocr']['base_url'],
+                    label="OXR Service URL"
                 )
-                dpi = gr.Slider(
-                    minimum=150,
-                    maximum=600,
-                    value=300,
-                    step=50,
-                    label="OCR DPI"
+                ocr_api_key = gr.Textbox(
+                    value=self.config['ocr']['api_key'],
+                    label="OXR API Key",
+                    type="password"
+                )
+                ocr_timeout = gr.Number(
+                    value=self.config['ocr']['timeout'],
+                    label="OXR Timeout (seconds)",
+                    minimum=0.1
                 )
 
             process_btn = gr.Button("🚀 Process PDF(s)", variant="primary")
@@ -65,48 +88,66 @@ class DataTab:
             status_output = gr.Textbox(label="Processing Status", lines=3)
 
             # Define processing function
-            def process_pdfs(single_pdf, batch_pdfs, language, dpi_value):
+            def process_pdfs(single_pdf, batch_pdfs, base_url, api_key, timeout):
                 try:
-                    # Initialize processor
+                    uploads = batch_pdfs or ([single_pdf] if single_pdf else [])
+                    if not uploads:
+                        return "", {}, "Error: No PDF file(s) provided"
+                    if not isinstance(uploads, (list, tuple)):
+                        uploads = [uploads]
+                    pdf_paths = [_file_path(upload) for upload in uploads]
                     config = {
+                        **self.config,
                         'ocr': {
-                            'language': language,
-                            'dpi': dpi_value
+                            'base_url': base_url,
+                            'api_key': api_key,
+                            'timeout': timeout
                         }
                     }
-                    self.processor = RyzeDataProcessor(config)
-
-                    # Determine which PDFs to process
+                    processor = RyzeDataProcessor(config)
+                    self.processor = processor
                     if batch_pdfs:
-                        pdf_paths = batch_pdfs
-                        results = self.processor.process_batch(pdf_paths)
-                        status = f"Processed {len(results)} PDF files in batch mode"
-                    elif single_pdf:
-                        result = self.processor.process_single_pdf(single_pdf)
-                        results = [result]
-                        status = f"Processed single PDF: {os.path.basename(single_pdf)}"
+                        results = processor.process_batch(pdf_paths)
                     else:
-                        return "", {}, "Error: No PDF file(s) provided"
+                        results = [processor.process_single_pdf(pdf_paths[0])]
+                    if not results:
+                        return "", {}, "Processing failed: No results returned"
 
-                    # Extract results for display
-                    if results and results[0]['status'] == 'success':
-                        # Show OCR output from first file
-                        first_result = results[0]
-                        markdown_path = first_result['ocr_result']['output_path']
+                    successful = []
+                    errors = []
+                    for index, result in enumerate(results):
+                        name = os.path.basename(result.get('pdf_path') or pdf_paths[index])
+                        if result.get('status') != 'success':
+                            details = result.get('details') or {}
+                            error = details.get('error') or result.get('error', 'Unknown error')
+                            errors.append(f"{name}: {error}")
+                        elif result.get('dataset_result', {}).get('train_samples') == 0:
+                            errors.append(f"{name}: No training samples generated")
+                        else:
+                            successful.append(result)
 
-                        with open(markdown_path, 'r', encoding='utf-8') as f:
-                            ocr_text = f.read()[:5000]  # Show first 5000 chars
-
-                        # Dataset info
-                        dataset_info = {
-                            'processed_files': len(results),
-                            'output_directory': results[0]['output_dir'],
-                            'dataset_stats': results[0]['dataset_result']
-                        }
-
-                        return ocr_text, dataset_info, status
+                    dataset_info = {
+                        'processed_files': len(results),
+                        'successful_files': len(successful),
+                        'failed_files': len(errors),
+                        'results': results
+                    }
+                    if errors:
+                        status = (
+                            f"Processing failed for {len(errors)} of {len(results)} PDF file(s); "
+                            f"{len(successful)} succeeded.\n" + "\n".join(errors)
+                        )
                     else:
-                        return "", {}, f"Processing failed: {results[0].get('error', 'Unknown error')}"
+                        status = f"Successfully processed {len(successful)} PDF file(s)"
+                    if not successful:
+                        return "", dataset_info, status
+
+                    first_result = successful[0]
+                    dataset_info['output_directory'] = first_result['output_dir']
+                    dataset_info['dataset_stats'] = first_result['dataset_result']
+                    with open(first_result['ocr_result']['output_path'], 'r', encoding='utf-8') as f:
+                        ocr_text = f.read(5000)
+                    return ocr_text, dataset_info, status
 
                 except Exception as e:
                     logger.error(f"Processing failed: {str(e)}")
@@ -115,7 +156,7 @@ class DataTab:
             # Connect the processing function
             process_btn.click(
                 fn=process_pdfs,
-                inputs=[pdf_input, batch_input, ocr_lang, dpi],
+                inputs=[pdf_input, batch_input, ocr_base_url, ocr_api_key, ocr_timeout],
                 outputs=[ocr_output, dataset_output, status_output]
             )
 
@@ -125,7 +166,9 @@ class DataTab:
 class TrainingTab:
     """Training tab component"""
 
-    def __init__(self):
+    def __init__(self, config=None):
+        self.sft_config = dict((config or {}).get('sft', {}))
+        self.rl_config = dict((config or {}).get('rl', {}))
         self.sft_trainer = None
         self.rl_trainer = None
 
@@ -153,8 +196,9 @@ class TrainingTab:
                             "facebook/opt-125m",
                             "custom"
                         ],
-                        value="microsoft/phi-2",
-                        label="Base Model"
+                        value=self.sft_config.get('model_name', 'microsoft/phi-2'),
+                        label="Base Model",
+                        allow_custom_value=True,
                     )
                     custom_model_path = gr.Textbox(
                         label="Custom Model Path",
@@ -163,9 +207,9 @@ class TrainingTab:
                     )
 
                 with gr.Row():
-                    sft_epochs = gr.Slider(1, 10, value=3, step=1, label="Epochs")
-                    sft_batch_size = gr.Slider(1, 32, value=8, step=1, label="Batch Size")
-                    sft_lr = gr.Number(value=5e-5, label="Learning Rate")
+                    sft_epochs = gr.Slider(1, 10, value=self.sft_config.get('num_epochs', 3), step=1, label="Epochs")
+                    sft_batch_size = gr.Slider(1, 32, value=self.sft_config.get('batch_size', 8), step=1, label="Batch Size")
+                    sft_lr = gr.Number(value=self.sft_config.get('learning_rate', 5e-5), label="Learning Rate")
 
                 sft_train_btn = gr.Button("🎯 Start SFT Training", variant="primary")
 
@@ -199,13 +243,13 @@ class TrainingTab:
                     )
 
                 with gr.Row():
-                    rl_epochs = gr.Slider(1, 10, value=3, step=1, label="Epochs")
-                    rl_batch_size = gr.Slider(1, 16, value=4, step=1, label="Batch Size")
-                    rl_lr = gr.Number(value=1e-5, label="Learning Rate")
+                    rl_epochs = gr.Slider(1, 10, value=self.rl_config.get('num_epochs', 3), step=1, label="Epochs")
+                    rl_batch_size = gr.Slider(1, 16, value=self.rl_config.get('batch_size', 4), step=1, label="Batch Size")
+                    rl_lr = gr.Number(value=self.rl_config.get('learning_rate', 1e-5), label="Learning Rate")
 
                 with gr.Row():
-                    ppo_epochs = gr.Slider(1, 10, value=4, step=1, label="PPO Epochs")
-                    clip_ratio = gr.Number(value=0.2, label="Clip Ratio")
+                    ppo_epochs = gr.Slider(1, 10, value=self.rl_config.get('ppo_epochs', 4), step=1, label="PPO Epochs")
+                    clip_ratio = gr.Number(value=self.rl_config.get('clip_ratio', 0.2), label="Clip Ratio")
 
                 rl_train_btn = gr.Button("🚀 Start RL Training", variant="primary")
                 rl_output = gr.Textbox(label="RL Training Results", lines=10)
@@ -213,13 +257,14 @@ class TrainingTab:
 
             # Define training functions
             def toggle_custom_model(model_name):
-                return gr.Textbox.update(visible=(model_name == "custom"))
+                return gr.update(visible=(model_name == "custom"))
 
             def train_sft(train_path, val_path, model_name, custom_path, epochs, batch_size, lr):
                 try:
                     model_to_use = custom_path if model_name == "custom" else model_name
 
                     config = {
+                        **self.sft_config,
                         'model_name': model_to_use,
                         'num_epochs': epochs,
                         'batch_size': batch_size,
@@ -227,7 +272,7 @@ class TrainingTab:
                     }
 
                     self.sft_trainer = RyzeSFTTrainer(config)
-                    results = self.sft_trainer.train(train_path, val_path)
+                    results = self.sft_trainer.train(train_path, val_path or None)
 
                     output_text = f"""SFT Training Completed!
 
@@ -246,10 +291,12 @@ Model Saved At: {results['model_save_path']}
             def generate_rl_dataset(sft_model, input_data):
                 try:
                     if not self.sft_trainer:
-                        self.sft_trainer = RyzeSFTTrainer()
+                        self.sft_trainer = RyzeSFTTrainer(self.sft_config)
 
                     output_path = f"./rl_datasets/rl_dataset_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
                     results = self.sft_trainer.generate_rl_dataset(sft_model, input_data, output_path)
+                    if not results.get('num_samples'):
+                        return "Generation failed: No samples generated"
 
                     return f"Generated {results['num_samples']} samples\nSaved to: {results['output_path']}"
 
@@ -260,6 +307,7 @@ Model Saved At: {results['model_save_path']}
             def train_rl(model_path, data_path, epochs, batch_size, lr, ppo_epochs_val, clip_ratio_val):
                 try:
                     config = {
+                        **self.rl_config,
                         'num_epochs': epochs,
                         'batch_size': batch_size,
                         'learning_rate': lr,
@@ -322,7 +370,8 @@ Model Saved At: {results['final_model_path']}
 class EvaluationTab:
     """Evaluation tab component"""
 
-    def __init__(self):
+    def __init__(self, config=None):
+        self.config = dict(config or {})
         self.evaluator = None
 
     def create_interface(self) -> gr.Column:
@@ -343,9 +392,9 @@ class EvaluationTab:
                     )
 
                 with gr.Row():
-                    temperature = gr.Slider(0, 1, value=0.7, step=0.1, label="Temperature")
-                    do_sample = gr.Checkbox(value=False, label="Do Sample")
-                    max_tokens = gr.Slider(50, 1000, value=256, step=50, label="Max New Tokens")
+                    temperature = gr.Slider(0, 1, value=self.config.get('temperature', 0.7), step=0.1, label="Temperature")
+                    do_sample = gr.Checkbox(value=self.config.get('do_sample', False), label="Do Sample")
+                    max_tokens = gr.Number(value=self.config.get('max_new_tokens', 256), minimum=1, precision=0, label="Max New Tokens")
 
                 eval_btn = gr.Button("📈 Evaluate Model", variant="primary")
 
@@ -371,12 +420,17 @@ class EvaluationTab:
                 )
 
                 compare_btn = gr.Button("🔍 Compare Models", variant="primary")
-                comparison_output = gr.Dataframe(label="Comparison Results")
+                comparison_output = gr.Dataframe(
+                    label="Comparison Results",
+                    headers=["Model", "BLEU", "ROUGE-1", "ROUGE-L", "Exact Match"]
+                )
+                comparison_status = gr.Textbox(label="Comparison Status")
 
             # Define evaluation functions
             def evaluate_single_model(model_path, benchmark, temp, sample, max_tok):
                 try:
                     config = {
+                        **self.config,
                         'temperature': temp,
                         'do_sample': sample,
                         'max_new_tokens': max_tok
@@ -386,7 +440,9 @@ class EvaluationTab:
                     results = self.evaluator.evaluate_model(model_path, benchmark)
 
                     # Extract metrics
-                    test_results = results['results_by_split'].get('test', {})
+                    test_results = results['results_by_split'].get('test')
+                    if not test_results or not test_results.get('num_examples'):
+                        return {}, [], "Evaluation failed: No test examples available"
                     metrics = test_results.get('metrics', {})
 
                     # Prepare sample outputs
@@ -415,7 +471,7 @@ class EvaluationTab:
                         return [], "Please provide at least 2 model paths for comparison"
 
                     if not self.evaluator:
-                        self.evaluator = RyzeEvaluator()
+                        self.evaluator = RyzeEvaluator(self.config)
 
                     comparison_results = self.evaluator.compare_models(model_paths, benchmark)
 
@@ -423,16 +479,16 @@ class EvaluationTab:
                     comparison_data = []
                     for model_name, model_results in comparison_results['models'].items():
                         test_metrics = model_results['results_by_split']['test']['metrics']
-                        row = {
-                            'Model': model_name,
-                            'BLEU': f"{test_metrics.get('bleu', 0):.4f}",
-                            'ROUGE-1': f"{test_metrics.get('rouge-1', 0):.4f}",
-                            'ROUGE-L': f"{test_metrics.get('rouge-l', 0):.4f}",
-                            'Exact Match': f"{test_metrics.get('exact_match', 0):.4f}"
-                        }
+                        row = [
+                            model_name,
+                            f"{test_metrics.get('bleu', 0):.4f}",
+                            f"{test_metrics.get('rouge-1', 0):.4f}",
+                            f"{test_metrics.get('rouge-l', 0):.4f}",
+                            f"{test_metrics.get('exact_match', 0):.4f}"
+                        ]
                         comparison_data.append(row)
 
-                    return comparison_data
+                    return comparison_data, "Model comparison completed"
 
                 except Exception as e:
                     logger.error(f"Model comparison failed: {str(e)}")
@@ -448,7 +504,7 @@ class EvaluationTab:
             compare_btn.click(
                 fn=compare_models,
                 inputs=[models_input, comp_benchmark],
-                outputs=[comparison_output]
+                outputs=[comparison_output, comparison_status]
             )
 
         return gr.Column()

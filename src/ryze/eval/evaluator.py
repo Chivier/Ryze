@@ -44,20 +44,31 @@ class RyzeEvaluator:
         self.tokenizer = None
 
     def load_model(self, model_path: str):
-        """Load model for evaluation"""
+        """Load a complete model or an adapter with its recorded base model."""
         logger.info(f"Loading model from: {model_path}")
+        # Drop the previous evaluation model before allocating the next one.
+        self.model = None
+        self.tokenizer = None
+        if (Path(model_path) / "adapter_config.json").is_file():
+            from peft import PeftConfig
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_path)
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+            from ..rl.lora_utils import LoRAManager
 
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-            device_map="auto" if torch.cuda.is_available() else None
-        )
+            adapter_config = PeftConfig.from_pretrained(model_path)
+            self.model, self.tokenizer = LoRAManager.load_lora_model(
+                base_model_path=adapter_config.base_model_name_or_path,
+                lora_adapter_path=model_path,
+            )
+        else:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+            if self.tokenizer.pad_token is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                device_map="auto" if torch.cuda.is_available() else None,
+            )
         self.model.eval()
-
         logger.info(f"Model loaded on {self.device}")
 
     def generate_response(self, prompt: str) -> str:
@@ -89,11 +100,13 @@ class RyzeEvaluator:
 
     def evaluate_model(self, model_path: str, benchmark_name: str) -> Dict[str, Any]:
         """Evaluate model on a specific benchmark"""
+        # Load benchmark
+        benchmark_data = self.benchmark_runner.load_benchmark(benchmark_name)
         # Load model
         self.load_model(model_path)
 
         # Create output directory
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         model_name = Path(model_path).name
         run_output_dir = os.path.join(
             self.output_dir,
@@ -101,8 +114,6 @@ class RyzeEvaluator:
         )
         os.makedirs(run_output_dir, exist_ok=True)
 
-        # Load benchmark
-        benchmark_data = self.benchmark_runner.load_benchmark(benchmark_name)
 
         # Results storage
         all_results = {
@@ -121,17 +132,23 @@ class RyzeEvaluator:
             prompts = self.benchmark_runner.prepare_prompts(split_data)
 
             # Generate responses
-            model_outputs = {}
+            detailed_results = []
             references = []
             hypotheses = []
 
             for prompt_data in tqdm(prompts, desc=f"Generating {split_name}"):
                 prompt = prompt_data['prompt']
-                prompt_id = prompt_data['id']
 
                 # Generate response
                 response = self.generate_response(prompt)
-                model_outputs[prompt_id] = response
+                detailed_results.append({
+                    'id': prompt_data['id'],
+                    'instruction': prompt_data['instruction'],
+                    'input': prompt_data['input'],
+                    'expected_output': prompt_data['expected_output'],
+                    'category': prompt_data['category'],
+                    'model_output': response,
+                })
 
                 # Collect for metrics
                 references.append(prompt_data['expected_output'])
@@ -144,17 +161,12 @@ class RyzeEvaluator:
             # Combine metrics
             all_metrics = {**metrics, **diversity_metrics}
 
-            # Run benchmark evaluation
-            benchmark_results = self.benchmark_runner.run_benchmark(
-                benchmark_name,
-                model_outputs
-            )
 
             # Store results for this split
             split_results = {
                 'metrics': all_metrics,
                 'num_examples': len(split_data),
-                'detailed_results': benchmark_results['results_by_split'][split_name]
+                'detailed_results': detailed_results
             }
 
             all_results['results_by_split'][split_name] = split_results
@@ -243,8 +255,7 @@ class RyzeEvaluator:
             logger.info(f"Evaluating model: {model_path}")
             results = self.evaluate_model(model_path, benchmark_name)
 
-            model_name = Path(model_path).name
-            comparison_results['models'][model_name] = results
+            comparison_results['models'][model_path] = results
 
         # Create comparison summary
         comparison_output_dir = os.path.join(
@@ -334,7 +345,7 @@ class RyzeEvaluator:
                 return True
 
             def execute(self, inputs: dict) -> TaskResult:
-                mp = inputs.get("merged_model_path") or inputs.get("model_path", "")
+                mp = inputs.get("merged_model_path") or inputs.get("final_lora_path") or inputs.get("model_path", "")
                 bn = inputs.get("benchmark_name", "general_qa")
                 if not mp:
                     return TaskResult(status=TaskStatus.FAILED, error="No model_path provided")

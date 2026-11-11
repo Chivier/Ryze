@@ -72,3 +72,48 @@ class TestLoRAManager:
 
         LoRAManager.sequential_merge("base_model", ["lora1", "lora2"], str(tmp_path))
         assert mock_merge.call_count == 2
+
+
+def test_merge_preserves_checkpoint_tokenizer_and_uses_safe_merge(tmp_path):
+    from ryze.rl.lora_utils import LoRAManager
+
+    adapter = tmp_path / 'adapter'
+    adapter.mkdir()
+    (adapter / 'tokenizer_config.json').write_text('{}')
+    with patch('ryze.rl.lora_utils.AutoModelForCausalLM'), \
+            patch('ryze.rl.lora_utils.AutoTokenizer') as tokenizer_class, \
+            patch('ryze.rl.lora_utils.PeftModel') as peft:
+        LoRAManager.merge_lora_to_base('base', str(adapter), str(tmp_path / 'merged'))
+        tokenizer_class.from_pretrained.assert_called_once_with(str(adapter))
+        peft.from_pretrained.return_value.merge_and_unload.assert_called_once_with(safe_merge=True)
+
+
+def test_adapter_loading_preserves_checkpoint_tokenizer(tmp_path):
+    from ryze.rl.lora_utils import LoRAManager
+
+    adapter = tmp_path / 'adapter'
+    adapter.mkdir()
+    (adapter / 'tokenizer_config.json').write_text('{}')
+    with patch('ryze.rl.lora_utils.AutoModelForCausalLM'), \
+            patch('ryze.rl.lora_utils.AutoTokenizer') as tokenizer_class, \
+            patch('ryze.rl.lora_utils.PeftModel'):
+        LoRAManager.load_lora_model('base', str(adapter))
+        tokenizer_class.from_pretrained.assert_called_once_with(str(adapter))
+
+
+def test_lora_uses_fp32_trainable_weights_and_enables_checkpoint_gradients(tiny_policy_factory):
+    import torch
+    from ryze.rl.lora_utils import LoRAManager
+
+    model = tiny_policy_factory([[3, 2]]).half()
+    model.embeddings.weight.requires_grad_(False)
+    model.print_trainable_parameters = MagicMock()
+    model.enable_input_require_grads = MagicMock()
+    with patch('ryze.rl.lora_utils.AutoModelForCausalLM'), \
+            patch('ryze.rl.lora_utils.AutoTokenizer'), \
+            patch('ryze.rl.lora_utils.get_peft_model', return_value=model):
+        prepared, _ = LoRAManager.prepare_model_for_lora('base', MagicMock())
+    assert prepared.logits_by_position.dtype == torch.float32
+    assert prepared.embeddings.weight.dtype == torch.float16
+    assert prepared.config.use_cache is False
+    prepared.enable_input_require_grads.assert_called_once()

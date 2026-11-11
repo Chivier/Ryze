@@ -17,7 +17,7 @@ def sample_config():
     """Minimal Ryze config dict."""
     return {
         "data_processing": {
-            "ocr": {"language": "eng", "dpi": 150, "use_gpu": False},
+            "ocr": {"base_url": "http://127.0.0.1:8000/v1", "api_key": "dummy", "timeout": 30},
             "dataset": {
                 "min_text_length": 10,
                 "max_text_length": 512,

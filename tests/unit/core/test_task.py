@@ -1,5 +1,7 @@
 """Tests for ryze.core.task module."""
 
+from unittest.mock import MagicMock
+
 from ryze.core.task import ResourceRequirement, RyzeTask, TaskResult, TaskStatus, TaskType
 
 
@@ -57,3 +59,36 @@ class TestRyzeTask:
         assert d["task_type"] == "evaluation"
         assert d["name"] == "test-eval"
         assert d["status"] == "pending"
+
+    def test_runtime_inputs_are_validated_without_persisting_them(self):
+        task = ConcreteTask(TaskType.OCR)
+        original_inputs = task.inputs
+        task.execute = MagicMock(return_value=TaskResult(status=TaskStatus.COMPLETED))
+
+        result = task.run({"required_key": True, "upstream": "value"})
+
+        assert result.status == TaskStatus.COMPLETED
+        task.execute.assert_called_once_with({"required_key": True, "upstream": "value"})
+        assert task.inputs is original_inputs
+        assert task.inputs == {}
+        assert task.run().status == TaskStatus.FAILED
+
+    def test_validation_exception_is_a_failed_result(self):
+        task = ConcreteTask(TaskType.OCR)
+        task.validate_inputs = MagicMock(side_effect=RuntimeError("validation crashed"))
+        task.execute = MagicMock()
+
+        result = task.run()
+
+        assert result.status == task.status == TaskStatus.FAILED
+        assert result.error == "validation crashed"
+        assert result.duration_s >= 0
+        task.execute.assert_not_called()
+
+    def test_progress_is_reset_on_rerun(self):
+        task = ConcreteTask(TaskType.OCR, inputs={"required_key": True})
+        task.report_progress(0.75)
+
+        task.run()
+
+        assert task.to_dict()["progress"] == 0.0

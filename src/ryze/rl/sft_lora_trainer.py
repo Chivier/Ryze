@@ -1,6 +1,7 @@
 """SFT Trainer with LoRA support"""
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -8,7 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
-from transformers import DataCollatorForLanguageModeling, Trainer, TrainingArguments
+from transformers import Trainer, TrainingArguments, default_data_collator
 
 from .dataset_loader import DatasetLoader
 from .lora_utils import LoRAManager
@@ -57,6 +58,7 @@ class RyzeSFTLoRATrainer:
         """Prepare model with LoRA"""
         if model_name_or_path is None:
             model_name_or_path = self.base_model_name
+        self.base_model_name = model_name_or_path
 
         # Get LoRA configuration
         self.lora_config = LoRAManager.get_lora_config(
@@ -106,11 +108,9 @@ class RyzeSFTLoRATrainer:
             max_length=self.max_length
         )
 
-        # Data collator
-        data_collator = DataCollatorForLanguageModeling(
-            tokenizer=self.tokenizer,
-            mlm=False
-        )
+        # Keep the dataset's response-only labels; a causal-LM collator rebuilds
+        # labels from input_ids and silently trains on the prompt as well.
+        data_collator = default_data_collator
 
         # Setup training arguments
         training_args = TrainingArguments(
@@ -150,13 +150,7 @@ class RyzeSFTLoRATrainer:
             eval_dataset=data_loaders.get('val', {}).dataset if val_data_path else None,
             data_collator=data_collator,
         )
-        # transformers >=4.46 renamed 'tokenizer' to 'processing_class'
-        import inspect
-        _trainer_params = inspect.signature(Trainer.__init__).parameters
-        if 'processing_class' in _trainer_params:
-            trainer_kwargs['processing_class'] = self.tokenizer
-        else:
-            trainer_kwargs['tokenizer'] = self.tokenizer
+        trainer_kwargs['processing_class'] = self.tokenizer
 
         trainer = Trainer(**trainer_kwargs)
 
@@ -238,6 +232,8 @@ class RyzeSFTLoRATrainer:
                 lora_adapter_path=model_path
             )
 
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         self.model.eval()
 
         # Load input data
@@ -274,8 +270,8 @@ class RyzeSFTLoRATrainer:
                     pad_token_id=self.tokenizer.pad_token_id
                 )
 
-            generated_text = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-            response = generated_text.split("Response:")[-1].strip()
+            response_ids = outputs[0, inputs['input_ids'].shape[1]:]
+            response = self.tokenizer.decode(response_ids, skip_special_tokens=True).strip()
 
             rl_dataset.append({
                 'instruction': instruction,
@@ -286,7 +282,7 @@ class RyzeSFTLoRATrainer:
             })
 
         # Save RL dataset
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(rl_dataset, f, ensure_ascii=False, indent=2)
 
@@ -324,15 +320,23 @@ class RyzeSFTLoRATrainer:
                 val_path = inputs.get("val_path")
                 if not train_path:
                     return TaskResult(status=TaskStatus.FAILED, error="No train_path provided")
-                results = trainer.train(train_path, val_path)
-                return TaskResult(
-                    status=TaskStatus.COMPLETED,
-                    output=results,
-                    metrics={"training_loss": results.get("training_loss", 0)},
-                    artifacts=[
-                        results.get("lora_adapter_path", ""),
-                        results.get("merged_model_path", ""),
-                    ],
-                )
+                owns_model = trainer.model is None
+                try:
+                    results = trainer.train(train_path, val_path)
+                    return TaskResult(
+                        status=TaskStatus.COMPLETED,
+                        output=results,
+                        metrics={"training_loss": results.get("training_loss", 0)},
+                        artifacts=[
+                            results.get("lora_adapter_path", ""),
+                            results.get("merged_model_path", ""),
+                        ],
+                    )
+                finally:
+                    if owns_model:
+                        trainer.model = None
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
 
         return SFTTrainTask()

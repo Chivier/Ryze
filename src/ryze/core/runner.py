@@ -46,9 +46,13 @@ class LocalRunner(TaskRunner):
 
 
 class DistributedRunner(TaskRunner):
-    """Dispatches GPU tasks to PyLet instances, CPU tasks run locally."""
+    """Run CPU stages locally and reject unsupported remote GPU execution.
 
-    # GPU-requiring task types dispatched to cluster
+    PyLetManager allocates resources but has no task submission/result transport.
+    Use LocalRunner explicitly for local training rather than silently falling back.
+    """
+
+    # Task types that require a remote execution transport in distributed mode.
     _GPU_TASKS = {TaskType.SFT_TRAIN, TaskType.GRPO_TRAIN, TaskType.EVALUATION}
 
     def __init__(self, pylet_manager: Any = None) -> None:
@@ -56,31 +60,19 @@ class DistributedRunner(TaskRunner):
         self._pylet_manager = pylet_manager
 
     def run_task(self, task: RyzeTask, inputs: dict[str, Any]) -> TaskResult:
-        if task.task_type in self._GPU_TASKS and self._pylet_manager:
-            return self._run_distributed(task, inputs)
-        return self._local_runner.run_task(task, inputs)
-
-    def _run_distributed(self, task: RyzeTask, inputs: dict[str, Any]) -> TaskResult:
-        """Dispatch task to PyLet cluster."""
-        logger.info("Dispatching task %s to cluster", task.name)
-        try:
-            reqs = task.resource_requirements()
-            instance = self._pylet_manager.acquire_instance(task, reqs)
-            if not instance:
-                logger.warning("No cluster instance available, falling back to local")
-                return self._local_runner.run_task(task, inputs)
-            result = task.run(inputs)
-            self._pylet_manager.release_instance(task.task_id)
-            return result
-        except Exception as e:
-            logger.error("Distributed execution failed: %s, falling back to local", e)
+        if task.task_type not in self._GPU_TASKS:
             return self._local_runner.run_task(task, inputs)
 
+        if self._pylet_manager is None:
+            error = "Distributed GPU execution requires a configured PyLet manager"
+        else:
+            error = (
+                "Distributed GPU execution is unavailable: PyLet resource allocation "
+                "does not provide a remote task submission and result transport contract"
+            )
+        logger.error("Cannot dispatch task %s: %s", task.name, error)
+        task.status = TaskStatus.FAILED
+        return TaskResult(status=TaskStatus.FAILED, error=error)
+
     def cancel_task(self, task_id: str) -> bool:
-        if self._pylet_manager:
-            try:
-                self._pylet_manager.release_instance(task_id)
-                return True
-            except Exception:
-                pass
         return self._local_runner.cancel_task(task_id)

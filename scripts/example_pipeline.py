@@ -26,11 +26,12 @@ def run_complete_pipeline():
     # Step 1: Data Processing
     print("\n📄 Step 1: Processing PDF files...")
 
-    # Configuration for data processing
+    # Start OXR separately; credentials and URL may be supplied through the environment.
     data_config = {
         'ocr': {
-            'language': 'eng',
-            'dpi': 300
+            'base_url': os.environ.get('OXR_BASE_URL', 'http://127.0.0.1:8000/v1'),
+            'api_key': os.environ.get('OXR_API_KEY', 'dummy'),
+            'timeout': 300
         },
         'output_base': './example_output'
     }
@@ -44,6 +45,10 @@ def run_complete_pipeline():
 
     if os.path.exists(pdf_path):
         result = processor.process_single_pdf(pdf_path)
+        if result.get('status') != 'success':
+            raise RuntimeError(f"PDF processing failed: {result.get('details') or result.get('error')}")
+        if result['dataset_result'].get('train_samples', 0) == 0:
+            raise RuntimeError("PDF processing produced no training samples")
         print(f"✅ PDF processed: {result['output_dir']}")
 
         # Get the generated dataset paths

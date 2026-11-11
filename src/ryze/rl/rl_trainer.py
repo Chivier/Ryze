@@ -11,6 +11,13 @@ import torch.nn as nn
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from ._policy_utils import (
+    _completion_mask,
+    _input_device,
+    _masked_mean,
+    _token_log_probs,
+    _values,
+)
 from .dataset_loader import DatasetLoader
 
 logger = logging.getLogger(__name__)
@@ -62,9 +69,11 @@ class RyzeRLTrainer:
         # Load policy model (from SFT)
         self.model = AutoModelForCausalLM.from_pretrained(
             sft_model_path,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            # The manual full-model optimizer does not use AMP/master weights.
+            torch_dtype=torch.float32,
             device_map="auto" if torch.cuda.is_available() else None
         )
+        self.device = _input_device(self.model)
 
         # Load reference model (frozen)
         if ref_model_path:
@@ -89,7 +98,9 @@ class RyzeRLTrainer:
 
         # Initialize value head
         hidden_size = self.model.config.hidden_size
-        self.value_head = nn.Linear(hidden_size, 1).to(self.device)
+        self.value_head = nn.Linear(hidden_size, 1).to(
+            device=self.device, dtype=torch.float32
+        )
 
         # Setup optimizer
         self.optimizer = torch.optim.AdamW(
@@ -131,29 +142,22 @@ class RyzeRLTrainer:
         return torch.tensor(rewards, device=self.device)
 
     def compute_advantages(self, rewards: torch.Tensor, values: torch.Tensor) -> tuple:
-        """Compute advantages using GAE"""
-        advantages = torch.zeros_like(rewards)
-        last_advantage = 0
-
-        for t in reversed(range(len(rewards))):
-            if t == len(rewards) - 1:
-                next_value = 0
-            else:
-                next_value = values[t + 1]
-
-            delta = rewards[t] + self.gamma * next_value - values[t]
-            advantages[t] = last_advantage = delta + self.gamma * self.lam * last_advantage
-
-        returns = advantages + values
-        return advantages, returns
+        """Each response is an independent terminal episode, not a batch trajectory."""
+        returns = rewards.detach()
+        return returns - values.detach(), returns
 
     def ppo_step(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
-        """Perform one PPO optimization step"""
-        input_ids = batch['input_ids']
-        attention_mask = batch['attention_mask']
+        """Optimize likelihoods of sampled completion tokens only."""
+        if self.ppo_epochs < 1:
+            raise ValueError("ppo_epochs must be positive")
+        device = _input_device(self.model)
+        input_ids = batch['input_ids'].to(device)
+        attention_mask = batch['attention_mask'].to(device)
         prompts = batch['prompt']
+        prompt_width = input_ids.shape[1]
 
-        # Generate responses
+        # Keep dropout disabled for rollout and updates so the initial ratio is 1.
+        # eval() does not disable gradients during the optimization pass.
         self.model.eval()
         with torch.no_grad():
             generated = self.model.generate(
@@ -162,71 +166,61 @@ class RyzeRLTrainer:
                 max_new_tokens=256,
                 do_sample=True,
                 temperature=0.7,
-                pad_token_id=self.tokenizer.pad_token_id
+                pad_token_id=self.tokenizer.pad_token_id,
             )
+            if generated.shape[1] <= prompt_width:
+                raise ValueError("The policy generated no completion tokens")
+            completion_ids = generated[:, prompt_width:]
+            generation_config = getattr(self.model, 'generation_config', None)
+            eos_token_id = getattr(generation_config, 'eos_token_id', None)
+            if eos_token_id is None:
+                eos_token_id = self.tokenizer.eos_token_id
+            completion_attention = _completion_mask(completion_ids, eos_token_id)
+            generated_attention = torch.cat((attention_mask.bool(), completion_attention), dim=1)
+            position_ids = generated_attention.long().cumsum(dim=-1) - 1
+            position_ids.masked_fill_(~generated_attention, 0)
+            action_mask = torch.zeros_like(generated[:, 1:], dtype=torch.bool)
+            action_mask[:, prompt_width - 1:] = completion_attention
+            responses = [
+                self.tokenizer.decode(ids[mask], skip_special_tokens=True)
+                for ids, mask in zip(completion_ids, completion_attention)
+            ]
+            rewards = self.compute_rewards(responses, prompts)
+            old_outputs = self.model(
+                input_ids=generated, attention_mask=generated_attention,
+                position_ids=position_ids, output_hidden_states=True
+            )
+            old_values = _values(self.value_head, old_outputs.hidden_states[-1], generated_attention)
+            advantages, returns = self.compute_advantages(rewards.to(old_values.device), old_values)
+            old_log_probs = _token_log_probs(old_outputs.logits, generated)
 
-            # Extract only the generated part
-            generated_texts = []
-            for i, gen in enumerate(generated):
-                prompt_length = input_ids[i].shape[0]
-                response_ids = gen[prompt_length:]
-                response_text = self.tokenizer.decode(response_ids, skip_special_tokens=True)
-                generated_texts.append(response_text)
-
-            # Compute rewards
-            rewards = self.compute_rewards(generated_texts, prompts)
-
-            # Get values from value head
-            model_outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
-            last_hidden_state = model_outputs.hidden_states[-1]
-            values = self.value_head(last_hidden_state[:, -1, :]).squeeze()
-
-            # Compute advantages
-            advantages, returns = self.compute_advantages(rewards, values)
-
-            # Get old log probs
-            old_logits = self.model(input_ids=generated, attention_mask=torch.ones_like(generated)).logits
-            old_log_probs = torch.log_softmax(old_logits, dim=-1)
-
-        # PPO training
-        self.model.train()
-        total_loss = 0
-        total_policy_loss = 0
-        total_value_loss = 0
-
+        total_loss = total_policy_loss = total_value_loss = 0.0
         for _ in range(self.ppo_epochs):
-            # Forward pass
-            outputs = self.model(input_ids=generated, attention_mask=torch.ones_like(generated), output_hidden_states=True)
-            logits = outputs.logits
-            log_probs = torch.log_softmax(logits, dim=-1)
+            outputs = self.model(
+                input_ids=generated, attention_mask=generated_attention,
+                position_ids=position_ids, output_hidden_states=True
+            )
+            log_probs = _token_log_probs(outputs.logits, generated)
+            ratio = torch.exp(log_probs - old_log_probs.to(log_probs.device))
+            token_advantages = advantages.to(log_probs.device).unsqueeze(-1)
+            policy_loss = _masked_mean(torch.maximum(
+                -token_advantages * ratio,
+                -token_advantages * ratio.clamp(1 - self.clip_ratio, 1 + self.clip_ratio),
+            ), action_mask).mean()
 
-            # Get current values
-            last_hidden_state = outputs.hidden_states[-1]
-            current_values = self.value_head(last_hidden_state[:, -1, :]).squeeze()
-
-            # Compute ratio
-            ratio = torch.exp(log_probs - old_log_probs).mean(dim=-1).mean(dim=-1)
-
-            # Policy loss
-            policy_loss_1 = -advantages * ratio
-            policy_loss_2 = -advantages * torch.clamp(ratio, 1 - self.clip_ratio, 1 + self.clip_ratio)
-            policy_loss = torch.max(policy_loss_1, policy_loss_2).mean()
-
-            # Value loss
-            value_loss = nn.functional.mse_loss(current_values, returns)
-
-            # Total loss
-            loss = policy_loss + 0.5 * value_loss
-
-            # Backward pass
+            current_values = _values(self.value_head, outputs.hidden_states[-1], generated_attention)
+            clipped_values = old_values + (current_values - old_values).clamp(-self.value_clip, self.value_clip)
+            value_loss = 0.5 * torch.maximum(
+                (current_values.float() - returns.float()).square(),
+                (clipped_values.float() - returns.float()).square(),
+            ).mean()
+            loss = policy_loss + value_loss.to(policy_loss.device)
             self.optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
-                list(self.model.parameters()) + list(self.value_head.parameters()),
-                self.max_grad_norm
+                list(self.model.parameters()) + list(self.value_head.parameters()), self.max_grad_norm
             )
             self.optimizer.step()
-
             total_loss += loss.item()
             total_policy_loss += policy_loss.item()
             total_value_loss += value_loss.item()
@@ -235,7 +229,7 @@ class RyzeRLTrainer:
             'loss': total_loss / self.ppo_epochs,
             'policy_loss': total_policy_loss / self.ppo_epochs,
             'value_loss': total_value_loss / self.ppo_epochs,
-            'mean_reward': rewards.mean().item()
+            'mean_reward': rewards.mean().item(),
         }
 
     def train(self, sft_model_path: str, rl_data_path: str) -> Dict[str, Any]:

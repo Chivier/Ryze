@@ -84,31 +84,33 @@ class RyzeTask(ABC):
         self._progress_callback = callback
 
     def run(self, inputs: dict[str, Any] | None = None) -> TaskResult:
-        """Run the task with lifecycle management."""
-        run_inputs = {**self.inputs, **(inputs or {})}
+        """Run with effective inputs visible during validation and execution."""
+        original_inputs = self.inputs
+        self.inputs = {**original_inputs, **(inputs or {})}
         self.status = TaskStatus.PREPARING
-        self._start_time = time.time()
+        self._progress = 0.0
+        self._start_time = time.perf_counter()
 
-        if not self.validate_inputs():
-            self.status = TaskStatus.FAILED
-            return TaskResult(
-                status=TaskStatus.FAILED,
-                error=f"Input validation failed for task {self.task_id}",
-            )
-
-        self.status = TaskStatus.RUNNING
         try:
-            result = self.execute(run_inputs)
+            if not self.validate_inputs():
+                raise ValueError(f"Input validation failed for task {self.task_id}")
+            if self.status == TaskStatus.CANCELLED:
+                result = TaskResult(status=TaskStatus.CANCELLED, error="Task cancelled")
+            else:
+                self.status = TaskStatus.RUNNING
+                result = self.execute(self.inputs)
+                if self.status == TaskStatus.CANCELLED:
+                    result = TaskResult(status=TaskStatus.CANCELLED, error="Task cancelled")
             self.status = result.status
-            result.duration_s = time.time() - self._start_time
-            return result
-        except Exception as e:
-            self.status = TaskStatus.FAILED
-            return TaskResult(
-                status=TaskStatus.FAILED,
-                error=str(e),
-                duration_s=time.time() - self._start_time,
-            )
+        except Exception as exc:
+            status = TaskStatus.CANCELLED if self.status == TaskStatus.CANCELLED else TaskStatus.FAILED
+            result = TaskResult(status=status, error=str(exc))
+        finally:
+            self.inputs = original_inputs
+
+        self.status = result.status
+        result.duration_s = time.perf_counter() - self._start_time
+        return result
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize task metadata."""

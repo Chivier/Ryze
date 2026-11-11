@@ -43,20 +43,25 @@ class ResourceTracker:
 
     def has_capacity(self, gpu_count: int, memory_gb: float = 0.0) -> bool:
         """Check if the cluster has enough free resources."""
+        if gpu_count < 0:
+            raise ValueError("gpu_count must be non-negative")
         available = self.available_gpus()
         if len(available) < gpu_count:
             return False
         if memory_gb > 0:
-            total_free = sum(g.memory_free_gb for g in available[:gpu_count])
+            largest = sorted(available, key=lambda gpu: gpu.memory_free_gb, reverse=True)
+            total_free = sum(g.memory_free_gb for g in largest[:gpu_count])
             return total_free >= memory_gb
         return True
 
     def allocate(self, task_id: str, gpu_count: int) -> list[str]:
         """Allocate GPUs to a task. Returns list of GPU IDs."""
+        if gpu_count < 0:
+            raise ValueError("gpu_count must be non-negative")
         available = self.available_gpus()
         if len(available) < gpu_count:
             return []
-        allocated = available[:gpu_count]
+        allocated = sorted(available, key=lambda gpu: gpu.memory_free_gb, reverse=True)[:gpu_count]
         for gpu in allocated:
             gpu.assigned_task = task_id
         return [g.gpu_id for g in allocated]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -31,7 +32,8 @@ class RyzeDataProcessor:
         # Create output directory
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         pdf_name = Path(pdf_path).stem
-        output_dir = os.path.join(self.output_base, f"{pdf_name}_{timestamp}")
+        os.makedirs(self.output_base, exist_ok=True)
+        output_dir = tempfile.mkdtemp(prefix=f"{pdf_name}_{timestamp}_", dir=self.output_base)
         markdown_dir = os.path.join(output_dir, "markdown")
         dataset_dir = os.path.join(output_dir, "dataset")
 

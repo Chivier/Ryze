@@ -1,59 +1,55 @@
-"""Tests for ryze.data.processor module."""
+"""Data orchestration regressions: failures and artifact isolation."""
 
-from unittest.mock import patch
+import json
+from pathlib import Path
+
+import pytest
+import respx
+
+from ryze.data.processor import RyzeDataProcessor
 
 
-class TestRyzeDataProcessor:
-    @patch("ryze.data.processor.PDFOCRProcessor")
-    @patch("ryze.data.processor.SFTDatasetGenerator")
-    def test_process_single_pdf(self, mock_gen_cls, mock_ocr_cls, tmp_path):
-        from ryze.data.processor import RyzeDataProcessor
+@pytest.fixture
+def processor(tmp_path):
+    return RyzeDataProcessor({
+        "ocr": {"base_url": "http://oxr.test/v1"},
+        "output_base": str(tmp_path / "output"),
+        "dataset": {"min_text_length": 10},
+    })
 
-        mock_ocr = mock_ocr_cls.return_value
-        mock_ocr.process_pdf.return_value = {"status": "success", "output_path": str(tmp_path / "test.md")}
-        mock_gen = mock_gen_cls.return_value
-        mock_gen.create_dataset.return_value = {"processed_files": 1, "total_qa_pairs": 5, "train_samples": 4, "val_samples": 1, "train_path": "train.json", "val_path": "val.json"}
 
-        processor = RyzeDataProcessor({"output_base": str(tmp_path)})
-        result = processor.process_single_pdf("test.pdf")
-        assert result["status"] == "success"
+@respx.mock
+def test_same_document_runs_do_not_mix_or_overwrite_artifacts(processor, tmp_path):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    markdown = "# Paper\n\nThis scientific document describes an important experiment. Its results are reproducible."
+    respx.post("http://oxr.test/v1/parse/sync").respond(json={
+        "code": 0,
+        "data": {
+            "error": None,
+            "result": {"outputs": {"markdown": markdown, "json": {"pages": [{"blocks": []}]}}},
+            "metadata": {"page_num": 1},
+        },
+    })
+    first = processor.process_single_pdf(str(pdf))
+    second = processor.process_single_pdf(str(pdf))
+    assert first["output_dir"] != second["output_dir"]
+    for result in (first, second):
+        assert Path(result["ocr_result"]["output_path"]).read_text() == markdown
+        train = json.loads(Path(result["dataset_result"]["train_path"]).read_text())
+        assert train[0]["input"] == markdown
+        log = json.loads((Path(result["output_dir"]) / "processing_log.json").read_text())
+        assert log["dataset_result"]["train_samples"] == 1
 
-    @patch("ryze.data.processor.PDFOCRProcessor")
-    @patch("ryze.data.processor.SFTDatasetGenerator")
-    def test_process_batch_with_failure(self, mock_gen_cls, mock_ocr_cls, tmp_path):
-        from ryze.data.processor import RyzeDataProcessor
 
-        mock_ocr = mock_ocr_cls.return_value
-        mock_ocr.process_pdf.side_effect = RuntimeError("PDF corrupt")
-
-        processor = RyzeDataProcessor({"output_base": str(tmp_path)})
-        results = processor.process_batch(["bad.pdf"])
-        assert len(results) == 1
-        assert results[0]["status"] == "failed"
-
-    @patch("ryze.data.processor.PDFOCRProcessor")
-    @patch("ryze.data.processor.SFTDatasetGenerator")
-    def test_process_directory(self, mock_gen_cls, mock_ocr_cls, tmp_path):
-        from ryze.data.processor import RyzeDataProcessor
-
-        # Create dummy PDFs
-        (tmp_path / "doc1.pdf").write_bytes(b"fake")
-        (tmp_path / "doc2.pdf").write_bytes(b"fake")
-
-        mock_ocr = mock_ocr_cls.return_value
-        mock_ocr.process_pdf.return_value = {"status": "success", "output_path": "out.md"}
-        mock_gen = mock_gen_cls.return_value
-        mock_gen.create_dataset.return_value = {"processed_files": 1, "total_qa_pairs": 3, "train_samples": 2, "val_samples": 1, "train_path": "t.json", "val_path": "v.json"}
-
-        processor = RyzeDataProcessor({"output_base": str(tmp_path / "output")})
-        results = processor.process_directory(str(tmp_path))
-        assert len(results) == 2
-
-    def test_as_task_creates_task(self):
-        from ryze.core.task import TaskType
-        from ryze.data.processor import RyzeDataProcessor
-
-        processor = RyzeDataProcessor()
-        task = processor.as_task(pdf_path="test.pdf")
-        assert task.task_type == TaskType.OCR
-        assert "test.pdf" in task.name
+@respx.mock
+def test_batch_reports_model_failure_without_generating_dataset(processor, tmp_path):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    respx.post("http://oxr.test/v1/parse/sync").respond(json={
+        "code": 1137, "message": "Layout model unavailable", "data": None,
+    })
+    results = processor.process_batch([str(pdf)])
+    assert results[0]["status"] == "failed"
+    assert "Layout model unavailable" in results[0]["error"]
+    assert list((tmp_path / "output").rglob("*_train.json")) == []

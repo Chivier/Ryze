@@ -89,8 +89,8 @@ class MetricsCalculator:
         hyp_bigrams = Counter(zip(hyp_tokens[:-1], hyp_tokens[1:]))
         bigram_overlap = sum((ref_bigrams & hyp_bigrams).values())
 
-        rouge_2_p = bigram_overlap / len(list(hyp_bigrams)) if hyp_bigrams else 0
-        rouge_2_r = bigram_overlap / len(list(ref_bigrams)) if ref_bigrams else 0
+        rouge_2_p = bigram_overlap / sum(hyp_bigrams.values()) if hyp_bigrams else 0
+        rouge_2_r = bigram_overlap / sum(ref_bigrams.values()) if ref_bigrams else 0
         rouge_2_f = 2 * rouge_2_p * rouge_2_r / (rouge_2_p + rouge_2_r) if (rouge_2_p + rouge_2_r) > 0 else 0
 
         # ROUGE-L (LCS)
@@ -135,6 +135,8 @@ class MetricsCalculator:
         """Calculate all metrics for a batch of examples"""
         if len(references) != len(hypotheses):
             raise ValueError("Number of references and hypotheses must match")
+        if not references:
+            raise ValueError("At least one reference/hypothesis pair is required")
 
         all_metrics = {
             'bleu': [],
@@ -209,6 +211,6 @@ class MetricsCalculator:
             metrics['distinct-3'] = 0.0
 
         # Calculate average length
-        metrics['avg_length'] = np.mean([len(text.split()) for text in texts])
+        metrics['avg_length'] = float(np.mean([len(text.split()) for text in texts])) if texts else 0.0
 
         return metrics

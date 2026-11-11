@@ -42,3 +42,18 @@ class TestRyzeConfig:
         assert "cluster" in d
         assert "training" in d
         assert d["training"]["sft"]["base_model_name"] == "microsoft/phi-2"
+
+
+def test_rejects_obsolete_ocr_configuration():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RyzeConfig.model_validate({"data_processing": {"ocr": {"dpi": 300}}})
+
+
+def test_oxr_environment_configuration(monkeypatch):
+    monkeypatch.setenv("OXR_BASE_URL", "http://oxr.local/v1")
+    monkeypatch.setenv("OXR_API_KEY", "secret")
+    config = RyzeConfig()
+    assert config.data_processing.ocr.base_url == "http://oxr.local/v1"
+    assert config.data_processing.ocr.api_key == "secret"

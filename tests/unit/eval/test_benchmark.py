@@ -1,14 +1,16 @@
 """Tests for ryze.eval.benchmark module."""
 
+import pytest
+
 from ryze.eval.benchmark import BenchmarkRunner
 
 
 class TestBenchmarkRunner:
-    def test_load_benchmark_creates_sample(self, tmp_path):
+    def test_missing_benchmark_is_not_replaced_with_sample(self, tmp_path):
         runner = BenchmarkRunner({"benchmarks_dir": str(tmp_path)})
-        data = runner.load_benchmark("general_qa")
-        assert "test" in data
-        assert len(data["test"]) > 0
+        with pytest.raises(FileNotFoundError):
+            runner.load_benchmark("general_qa")
+        assert not (tmp_path / "general_qa.json").exists()
 
     def test_prepare_prompts(self, sample_benchmark):
         benchmarks_dir, name = sample_benchmark
@@ -39,3 +41,10 @@ class TestBenchmarkRunner:
         }
         runner.create_custom_benchmark("custom", data)
         assert (tmp_path / "custom.json").exists()
+
+    def test_listing_missing_directory_does_not_create_samples(self, tmp_path):
+        benchmarks_dir = tmp_path / "missing"
+        runner = BenchmarkRunner({"benchmarks_dir": str(benchmarks_dir)})
+
+        assert runner.get_available_benchmarks() == []
+        assert not benchmarks_dir.exists()
